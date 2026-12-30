@@ -1,0 +1,35 @@
+[package]
+name = "hansom-harness"
+description = "Plans the steps: looks at the screen the app sends, asks the model, checks and orders each step"
+version = "0.1.24"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Exact versions; everything below them is fixed in Cargo.lock.
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
+tokio = { version = "=1.55.0", features = ["rt", "macros", "sync", "time"] }
+aws-config = { version = "=1.15.0", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process", "credentials-login", "sso"] }
+aws-sdk-bedrock = { version = "=1.175.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-bedrockruntime = { version = "=1.162.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-credential-types = "=1.4.0"
+aws-smithy-types = "=1.10.1"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
+panic = "abort"  # the app sees it is gone and says so; else it would wait for ever
+
+# Looking closer at a picture stays fast.
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3

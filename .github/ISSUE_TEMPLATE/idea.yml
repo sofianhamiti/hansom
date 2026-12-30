@@ -1,0 +1,15 @@
+name: Idea
+description: Something Hansom should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What do you want to get done?
+      description: The task in your own words. How to build it can come later.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it today?

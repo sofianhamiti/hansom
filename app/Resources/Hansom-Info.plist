@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>Hansom</string>
+	<key>CFBundleIconFile</key>
+	<string>Hansom</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.hansom.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Hansom</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.24</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Hansom listens when you speak a task. What it hears stays on this Mac.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Hansom looks at the app it works in, to find the right buttons and check its work.</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>Hansom presses buttons and types for you while it works on a task.</string>
+</dict>
+</plist>
