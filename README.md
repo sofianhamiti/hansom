@@ -58,7 +58,7 @@ Your assistant gets back what Hansom found. When Hansom asks to delete, send or 
 <details>
 <summary>Turn this off, or connect another assistant</summary>
 
-Both are in the settings, under **Assistants**. Turn off **Let your AI assistants use Hansom**, or press **Copy MCP Settings** and paste them into another assistant that uses MCP.
+Both are in the settings, under **Assistants**. Turn off **Let other assistants give Hansom tasks**, or press **Copy MCP Settings** and paste them into another assistant that uses MCP.
 
 </details>
 
@@ -77,7 +77,7 @@ Both are in the settings, under **Assistants**. Turn off **Let your AI assistant
 <details>
 <summary>Remove Hansom</summary>
 
-In its settings, turn off **Let your AI assistants use Hansom** and remove the voice input under **Voice**. Then move Hansom to the Trash and delete `~/Library/Logs/Hansom`. In Keychain Access, delete the entries that start with "Hansom".
+In its settings, turn off **Let other assistants give Hansom tasks** and remove the voice input under **Voice**. Then move Hansom to the Trash and delete `~/Library/Logs/Hansom`. In Keychain Access, delete the entries that start with "Hansom".
 
 </details>
 
