@@ -4,3 +4,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+  # One pull request for all the small updates.
+  - package-ecosystem: cargo
+    directory: /harness
+    schedule:
+      interval: monthly
+    groups:
+      rust:
+        update-types: [minor, patch]
