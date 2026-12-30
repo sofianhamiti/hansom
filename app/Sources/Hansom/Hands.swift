@@ -452,8 +452,17 @@ final class Hands {
             if Behind.hasUser(job.pid) { throw UserThere(pid: job.pid) }
             return
         }
+        try pastTwin()
         let front = try wait(seconds) { NSWorkspace.shared.frontmostApplication?.processIdentifier == self.job.pid }
         if !front { throw Refused("target_not_front: keys would go to another app") }
+    }
+
+    /// A second copy of the same browser came to the front by itself: this one goes first again.
+    private func pastTwin() throws {
+        let id = NSRunningApplication(processIdentifier: job.pid)?.bundleIdentifier, workspace = NSWorkspace.shared
+        guard let front = workspace.frontmostApplication, front.processIdentifier != job.pid, id != nil, front.bundleIdentifier == id else { return }
+        _ = AXNode(pid: job.pid).set(kAXFrontmostAttribute, kCFBooleanTrue)
+        _ = try wait(1) { workspace.frontmostApplication?.processIdentifier == self.job.pid }
     }
 
     // MARK: the mouse
@@ -546,6 +555,7 @@ final class Hands {
             if job.entry?.element.layer.isEmpty == false, Eyes.windows(job.pid).isEmpty { throw Refused("off_target_window: a menu or dialog on another desktop gets no clicks") }
             return
         }
+        try pastTwin()
         for w in Eyes.list() where Eyes.bounds(w)?.contains(p) == true && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0 {
             let owner = w[kCGWindowOwnerPID as String] as? pid_t, name = w[kCGWindowOwnerName as String] as? String
             let level = w[kCGWindowLayer as String] as? Int

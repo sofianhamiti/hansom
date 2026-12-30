@@ -140,7 +140,13 @@ fn proven(answer: &str, quotes: &[Quote]) -> String {
         let text: String =
             q.text.chars().flat_map(|c| "\\*_`[]<>~".contains(c).then_some('\\').into_iter().chain([c])).collect();
         let host = |u: &String| u.split('/').nth(2).unwrap_or("").trim_start_matches("www.").to_string();
-        let from = q.url.as_ref().map_or(String::new(), |u| format!(" ([{}]({u}))", host(u)));
+        // The link leads to the words themselves: the browser goes there and marks them.
+        let words: String = q.text.bytes().fold(String::new(), |s, b| match b {
+            b if b.is_ascii_alphanumeric() => s + &char::from(b).to_string(),
+            b => s + &format!("%{b:02X}"),
+        });
+        let mark = |u: &String| if u.contains('#') { "" } else { "#" };
+        let from = q.url.as_ref().map_or(String::new(), |u| format!(" ([{}]({u}{}:~:text={words}))", host(u), mark(u)));
         out += &format!("\n{}. “{text}”{from}", i + 1);
     }
     out
@@ -277,6 +283,8 @@ struct Run {
     pointer: Option<(i64, i64)>,
     line: String,
     fresh: String,
+    /// The field that the last of it went into.
+    typed_in: Option<String>,
     opened: Option<String>,
     /// The last step and when it was posted, on the app's clock.
     last: Option<(Cmd, f64)>,
@@ -685,7 +693,13 @@ impl Harness {
             Do::Type(..) => {
                 r.line = tail(&format!("{}{text}", r.line)).rsplit('\n').next().unwrap_or("").into();
                 if !search {
-                    r.fresh = tail(&format!("{}{text}", r.fresh));
+                    // Each field on a line of its own in the question.
+                    let moved = c.el().is_some()
+                        && !r.fresh.is_empty()
+                        && r.typed_in.as_ref() != on.as_ref().map(El::describe).as_ref();
+                    let line = if moved { "\n" } else { "" };
+                    r.fresh = tail(&format!("{}{line}{text}", r.fresh));
+                    r.typed_in = on.as_ref().map(El::describe);
                 }
             }
             Do::Press(_) | Do::Click { .. } => r.fresh.clear(),
@@ -1558,7 +1572,7 @@ mod tests {
         let quotes = [q("", None), q("thin *walls*", Some("https://www.a.com/x")), q("Booked", None)];
         assert_eq!(
             proven("Loft [3, 2]. Best [1] [2026] [so far] [2]", &quotes),
-            "Loft [1] [2]. Best [2026] [so far] [2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x))"
+            "Loft [1] [2]. Best [2026] [so far] [2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x#:~:text=thin%20%2Awalls%2A))"
         );
         assert_eq!(proven("items[0] and [1]", &[]), "items[0] and [1]");
     }

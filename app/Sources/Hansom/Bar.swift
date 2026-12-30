@@ -652,10 +652,15 @@ struct Answer: NSViewRepresentable {
         func textView(_ v: NSTextView, clickedOnLink link: Any, at i: Int) -> Bool { !["http", "https", "mailto"].contains((link as? URL)?.scheme?.lowercased()) }
     }
 
+    /// The first click opens a link, also while another app has the keyboard.
+    final class Words: NSTextView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+
     func makeCoordinator() -> Links { Links() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = Fading(), v = NSTextView(frame: .zero)
+        let scroll = Fading(), v = Words(frame: .zero)
         (v.isVerticallyResizable, v.autoresizingMask, v.textContainer!.widthTracksTextView) = (true, .width, true)
         (v.maxSize, scroll.documentView, scroll.hasVerticalScroller) = (NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude), v, true)
         (scroll.drawsBackground, scroll.autohidesScrollers, scroll.scrollerStyle) = (false, true, .overlay)
