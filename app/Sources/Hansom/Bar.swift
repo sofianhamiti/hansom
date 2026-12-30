@@ -209,7 +209,11 @@ class Bar: NSPanel, NSWindowDelegate {
             if start, !words.isEmpty, keys.isEmpty { return send() }  // with something typed since, the user sees it first
             guard isKeyWindow else { return }
             open()
-            DispatchQueue.main.async { for key in keys { self.sendEvent(key) } }  // once the caret is at the end
+            // The field can get the words a moment later: a letter before that would replace them.
+            for _ in 0..<50 where editor?.string != model.text { try? await Task.sleep(for: .milliseconds(10)) }
+            guard isKeyWindow else { return }
+            editor?.moveToEndOfDocument(nil)
+            for key in keys { sendEvent(key) }
         }
     }
 

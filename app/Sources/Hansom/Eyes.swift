@@ -19,7 +19,10 @@ struct Grid {
             let row = p + (r * height + height / 2) / Self.rows * bytesPerRow
             for c in 0..<Self.columns {
                 let o = (c * width + width / 2) / Self.columns * 4
-                cells[r * Self.columns + c] = UInt8((Int(row[o]) * 29 + Int(row[o + 1]) * 150 + Int(row[o + 2]) * 77) >> 8)
+                let blue = Int(row[o]) * 29
+                let green = Int(row[o + 1]) * 150
+                let red = Int(row[o + 2]) * 77
+                cells[r * Self.columns + c] = UInt8((blue + green + red) >> 8)
             }
         }
     }

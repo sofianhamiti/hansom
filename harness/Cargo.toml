@@ -11,7 +11,7 @@ publish = false
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
-tokio = { version = "=1.55.0", features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "=1.55.1", features = ["rt", "macros", "sync", "time"] }
 aws-config = { version = "=1.15.0", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process", "credentials-login", "sso"] }
 aws-sdk-bedrock = { version = "=1.175.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-bedrockruntime = { version = "=1.162.0", default-features = false, features = ["rt-tokio", "default-https-client"] }

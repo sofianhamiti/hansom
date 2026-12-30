@@ -64,13 +64,12 @@ Both are in the settings, under **Assistants**. Turn off **Let other assistants 
 
 ## Safety
 
-- **Apps:** every app except Finder is off until you turn it on, and Hansom can't see or use one that is off. Password managers are always off. A browser that is on includes every site you're signed in to.
-- **Asking:** it's built to ask before it deletes, sends, books, pays, confirms, signs in or runs a Terminal command. From Finder it's built not to open files that can run commands, such as scripts and installers: you open those yourself. It can make mistakes: a delete button with an unclear name can get past this check, a file opened from a browser or a mail isn't checked this way, and a Terminal command you allow can reach other apps and files.
-- **What leaves your Mac:** Hansom reads one app at a time, and only apps you turned on: the one you are in when you ask, then those the task needs. The text of that app goes to the AI provider you chose, with a picture of it when Hansom needs one. So do your request, the names of your open browsers, and the name of the app you are in if it is turned off. Finder is on from the start, but what its windows show stays on your Mac until Hansom opens Finder or a folder for your task. A follow-up in the same conversation can send your earlier requests, the answers, notes and last steps again, file names included. How long the provider keeps them depends on its own rules. Hansom never sends video. If you turn on an AI site such as Google AI Mode, it types questions there too. If another agent gave the task, it gets the answer.
-- **Your API key:** Hansom keeps it in the Mac's Keychain and sends it only to the provider you chose. It protects that connection with [post-quantum encryption](https://docs.rs/rustls/latest/rustls/manual/_05_defaults/index.html) where the provider supports it, as Bedrock, Gemini and OpenRouter do. With a ChatGPT plan, OpenAI's Codex makes the connection.
-- **Your voice:** Hansom turns your speech into text on your Mac. It doesn't save or send the recording. The text becomes your request.
-- **Task logs:** Hansom saves a log of each task on your Mac, in `~/Library/Logs/Hansom/runs`. A log has your request, the text Hansom read in the app, what it did and its answer, so it can hold private text. It has no pictures and no sound. In **General > Keep task logs** you choose **Never**, **30 days** (the default) or **Forever**. Hansom deletes old logs only while it's open, and doesn't send log files anywhere. They are in [OpenTelemetry](https://opentelemetry.io)'s format, so tools like [OTel Desktop Viewer](https://github.com/CtrlSpice/otel-desktop-viewer) can open them on your Mac.
-- **Usage:** beside the logs, Hansom keeps a line for each task: your request, its time, websites, steps, tokens, model and your vote. When its log is deleted, it goes too. The cost is an estimate from the public prices on [models.dev](https://models.dev), and the time saved one from research: 50 seconds for each website and 3 for each step that worked, less the time Hansom took. What failed or was wrong only takes time off.
+- **You choose the apps.** All but Finder are off until you turn them on. A browser that is on includes every site you're signed in to.
+- **It's built to ask first** before it deletes, sends, books, pays or signs in. It can miss one, so watch it.
+- **Your AI provider sees what it works on:** your request, and the text and sometimes a picture of the app it is using.
+- **The rest stays on your Mac:** your voice recording and the task logs, which can hold private text. Your API key is in the Keychain and goes only to your provider.
+
+[Everything it reads, sends and keeps](docs/safety.md)
 
 [Build it yourself](CONTRIBUTING.md) · [Report a problem](https://github.com/sofianhamiti/hansom/issues/new/choose) · [Security](SECURITY.md)
 

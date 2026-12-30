@@ -191,9 +191,9 @@ class Voice: ObservableObject {
 
         /// With a little silence after it: the last word needs that. Nil when it is too short for a word.
         func samples() -> [Float]? {
-            let (now, rate) = lock.withLock { (all, rate) }
-            guard Double(now.count) > rate * 0.3 else { return nil }
-            return (try? AudioConverter(sampleRate: 16000).resample(now, from: rate)).map { $0 + [Float](repeating: 0, count: 8000) }
+            let (now, hertz) = lock.withLock { (all, rate) }
+            guard Double(now.count) > hertz * 0.3 else { return nil }
+            return (try? AudioConverter(sampleRate: 16000).resample(now, from: hertz)).map { $0 + [Float](repeating: 0, count: 8000) }
         }
     }
 }

@@ -32,8 +32,8 @@ enum Behind {
             if let hit = node.element(at: p), hit.role == "AXDockItem" || hit.role == "AXButton" { return dock }  // a button: a window in Mission Control
         }
         // It lifts its window over the user's for a moment: a click meant for theirs.
-        let (user, flash) = lock.withLock { (user, now() < sentBack + 1) }
-        if flash, let user, window(user, at: p) != nil { return user }
+        let (theirs, flash) = lock.withLock { (user, now() < sentBack + 1) }
+        if flash, let theirs, window(theirs, at: p) != nil { return theirs }
         return Eyes.list().first {
             !["Window Server", "Dock"].contains($0[kCGWindowOwnerName as String] as? String) && !Hands.clickThrough.contains($0[kCGWindowNumber as String] as? Int ?? 0) && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 && Eyes.bounds($0)?.contains(p) == true
         }?[kCGWindowOwnerPID as String] as? pid_t
