@@ -46,7 +46,12 @@ struct AXNode {
     var title: String { string(kAXTitleAttribute) }
     var label: String { string(kAXDescriptionAttribute) }
     var placeholder: String { string("AXPlaceholderValue") }
-    var value: String? { attr(kAXValueAttribute) == nil ? nil : string(kAXValueAttribute) }
+    /// Of a time field "PM", and not the 2 that stands for it.
+    var value: String? {
+        guard attr(kAXValueAttribute) != nil else { return nil }
+        let own = string(kAXValueAttribute), shown = own.isEmpty || role != "AXIncrementor" ? "" : string(kAXValueDescriptionAttribute)
+        return shown.isEmpty ? own : shown
+    }
     var enabled: Bool { attr(kAXEnabledAttribute) as? Bool ?? true }
     var children: [AXNode] { nodes(kAXChildrenAttribute) }
     var parent: AXNode? { node(kAXParentAttribute) }

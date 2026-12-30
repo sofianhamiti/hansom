@@ -30,6 +30,11 @@ const SAME: u32 = 3;
 
 /// So many new windows or tabs in a row are a mistake.
 const NEWS: u32 = 4;
+/// The same steps at the same address, whatever else moves on the screen: it is told so, and later stopped.
+const ROUNDS: (u32, u32) = (4, 8);
+/// Replies one after the other that only look: the same.
+const STARES: (u32, u32) = (4, 8);
+const STUCK: &str = "Stopped: Hansom kept repeating the same steps. Say what to do differently.";
 
 /// The longest a line waits for its control; or this long after the last
 /// change when something new has come without it; or with nothing new at all.
@@ -179,6 +184,8 @@ pub struct Memory {
     screens: Screens,
     /// How often it did the same from the same screen, and what of that it did too often.
     circles: HashMap<(u64, Vec<String>), u32>,
+    /// The same by address: a clock or a spinner makes every screen a new one.
+    rounds: HashMap<(String, Vec<String>), u32>,
     round: Vec<String>,
     /// The line under way, and what it sends.
     running: Option<(String, Option<String>)>,
@@ -249,6 +256,8 @@ struct Turn {
     approved: bool,
     refused: bool,
     lines: usize,
+    waited: bool,
+    noted: bool,
     only_said: bool,
     done: Option<String>,
     did: Vec<String>,
@@ -273,6 +282,9 @@ struct Run {
     recoveries: u32,
     refused_turns: u32,
     idle: u32,
+    stares: u32,
+    /// It was asked once for the answer that its done left out.
+    untold: bool,
     repeats: u32,
     /// New windows or tabs opened one after the other, with nothing done in them.
     news: u32,
@@ -443,6 +455,7 @@ impl Harness {
                 return Did::Ok;
             }
             Do::Note(t) => {
+                self.r.borrow_mut().t.noted = true;
                 self.m.borrow_mut().notes.push(t.clone());
                 return Did::Ok;
             }
@@ -509,6 +522,7 @@ impl Harness {
                 return Did::Ok;
             }
             Do::Wait(ms) => {
+                self.r.borrow_mut().t.waited = true;
                 let (small, was) = (self.r.borrow().t.small, list.map(|l| l.t));
                 let more = || self.app.list.borrow().as_ref().filter(|l| small && Some(l.t) != was).map(|_| ());
                 self.app.wait(*ms as f64 / 1000.0, more).await;
@@ -528,6 +542,17 @@ impl Harness {
             Do::Open(to) => {
                 if let Some(s) = SITES.iter().find(|s| leads_to(to, s) && !self.may_ask(s)) {
                     return self.deny(format!("The user has not switched on {}: search for it yourself.", s.1));
+                }
+                // It was the last step, and the page is there: a second tab with the same page helps nobody.
+                let same = self.r.borrow().last.as_ref().is_some_and(|(l, _)| l.raw == c.raw);
+                let there =
+                    list.and_then(|l| l.address()).is_some_and(|u| u.trim_end_matches('/') == to.trim_end_matches('/'));
+                if same && there {
+                    self.feedback(format!(
+                        "{} was not run again: that page is open and in front now. Go on in it.",
+                        c.raw
+                    ));
+                    return Did::Ok;
                 }
             }
             // It goes down where the pointer is: only a place that was checked will do.
@@ -676,7 +701,8 @@ impl Harness {
     fn ran(&self, c: &Cmd, on: Option<El>, at: f64, came: Option<String>, seq: i64) {
         let named = c.el().and(on.as_ref());
         let shown = named.map_or(String::new(), |e| format!(" = {}", e.describe()));
-        let new = if c.opens_new() { ": the new one is open and in front now, go on in it" } else { "" };
+        let page = matches!(&c.what, Do::Open(to) if to.starts_with("http"));
+        let new = if c.opens_new() || page { ": the new one is open and in front now, go on in it" } else { "" };
         self.m.borrow_mut().confirmed.push(format!("{} (ok{new}){shown}", c.raw));
         let r = &mut *self.r.borrow_mut();
         match &c.what {
@@ -693,16 +719,28 @@ impl Harness {
             Do::Type(..) => {
                 r.line = tail(&format!("{}{text}", r.line)).rsplit('\n').next().unwrap_or("").into();
                 if !search {
-                    // Each field on a line of its own in the question.
-                    let moved = c.el().is_some()
-                        && !r.fresh.is_empty()
-                        && r.typed_in.as_ref() != on.as_ref().map(El::describe).as_ref();
-                    let line = if moved { "\n" } else { "" };
-                    r.fresh = tail(&format!("{}{line}{text}", r.fresh));
-                    r.typed_in = on.as_ref().map(El::describe);
+                    let (field, part) = on.as_ref().map_or_else(Default::default, label);
+                    // Filled in again, as after a page was opened anew: only the last counts.
+                    if !field.is_empty() && r.typed_in.as_ref() != Some(&field) {
+                        let old = format!("{field}: ");
+                        r.fresh = r.fresh.lines().filter(|l| !l.starts_with(&old)).collect::<Vec<_>>().join("\n");
+                    }
+                    let lead = match &r.typed_in {
+                        _ if c.el().is_none() => String::new(),
+                        Some(f) if *f == field => if part { " " } else { "" }.into(),
+                        _ => {
+                            let line = if r.fresh.is_empty() { "" } else { "\n" };
+                            if field.is_empty() { line.into() } else { format!("{line}{field}: ") }
+                        }
+                    };
+                    r.fresh = tail(&format!("{}{lead}{text}", r.fresh));
+                    r.typed_in = Some(field);
                 }
             }
-            Do::Press(_) | Do::Click { .. } => r.fresh.clear(),
+            Do::Press(_) | Do::Click { .. } => {
+                r.fresh.clear();
+                r.typed_in = None;
+            }
             _ if returns => r.line.clear(),
             _ => {}
         }
@@ -1106,7 +1144,7 @@ impl Harness {
             let r = &mut *self.r.borrow_mut();
             r.pages.drain(..r.kept.len()); // it went on; a reply that only waits gets them once more
         }
-        self.circle(key, &did);
+        self.circle(key, list.as_ref().and_then(|l| l.address()), &did);
         self.m.borrow_mut().screens.visit(key, did);
         if !skipped.is_empty() {
             let shown: Vec<String> = skipped.iter().take(5).map(|s| quote(&cut(s, 80))).collect();
@@ -1243,8 +1281,21 @@ impl Harness {
     // ---- the run -----------------------------------------------------------
 
     /// It goes round between screens: each step works, and nothing comes of it.
-    fn circle(&self, key: Option<u64>, did: &[String]) {
+    fn circle(&self, key: Option<u64>, at: Option<String>, did: &[String]) {
         let m = &mut *self.m.borrow_mut();
+        // Scrolling and arrow keys go on through a long page.
+        let pages = |d: &String| {
+            d.starts_with("scroll") || ["down", "up", "left", "right", "tab"].iter().any(|k| d.ends_with(k))
+        };
+        if !did.is_empty() && !did.iter().all(pages) {
+            let n = m.rounds.entry((at.unwrap_or_default(), did.to_vec())).or_default();
+            *n += 1;
+            if *n == ROUNDS.0 {
+                m.feedback.push(format!("You have done this {n} times now: {}. If the task only needs what you have already seen or noted, write done with it now. Otherwise try another way: the same again will stop the task.", did.join("; ")));
+            } else if *n >= ROUNDS.1 {
+                self.r.borrow_mut().t.over = Some(STUCK.into());
+            }
+        }
         let Some(key) = key.filter(|_| !did.is_empty()) else { return };
         let n = m.circles.entry((key, did.to_vec())).or_default();
         *n += 1;
@@ -1260,9 +1311,16 @@ impl Harness {
         if r.t.actions.is_empty() {
             r.refused_turns += u32::from(r.t.refused);
             r.idle = if self.app.changes.get() > changes { 0 } else { r.idle + 1 }; // it only looks, or waits
-            return r.refused_turns >= 3 || r.idle >= 15;
+            r.stares = if r.t.waited { 0 } else { r.stares + 1 };
+            if r.t.noted && r.t.done.is_none() && !r.t.waited {
+                self.feedback("That was only a note, and nothing else happens after it. If the task is complete, write done with the whole answer now.");
+            }
+            if r.stares == STARES.0 {
+                self.feedback(format!("You have only looked for {} turns. Looking again shows the same. Answer now with done from what you see, and name what you could not read, or do something else.", r.stares));
+            }
+            return r.refused_turns >= 3 || r.idle >= 15 || r.stares >= STARES.1;
         }
-        (r.refused_turns, r.idle) = (0, 0);
+        (r.refused_turns, r.idle, r.stares) = (0, 0, 0);
         let moved = self.app.changes.get() > changes;
         let (done, same) = (r.t.done.is_some(), r.t.actions == r.before);
         let once = r.t.typed && !r.t.submits || r.t.approved;
@@ -1375,7 +1433,13 @@ impl Harness {
                 let r = self.r.borrow();
                 r.t.typed && !r.t.submits && r.t.actions == r.before
             };
-            let told = if retyped {
+            // What it found out is in its notes, and the person sees only the answer.
+            let empty = summary.trim().trim_end_matches('.').len() <= 4 && said().is_empty();
+            let untold = empty && !self.r.borrow().untold && !self.m.borrow().notes.is_empty();
+            let told = if untold {
+                self.r.borrow_mut().untold = true;
+                "You wrote done without the answer. The user sees only what stands in done, not your notes: write done with all that the task asked to be told, from your notes.".to_string()
+            } else if retyped {
                 "You wrote done after typing exactly the same text as last turn. Typing it again is not progress: a field that keeps its text may now hold it twice. Check the field and fix it, or say what is blocking you. Do not type the same text again.".to_string()
             } else if nothing {
                 "You wrote done, but your last action changed nothing on screen, so it may not have worked, or not yet. Look first. If the task is complete, reply with done alone; otherwise try another way, but do not send the same thing twice.".into()
@@ -1396,7 +1460,7 @@ impl Harness {
             }
         }
         if turn < TURNS {
-            return Err("Stopped: Hansom kept repeating the same steps. Say what to do differently.".into());
+            return Err(STUCK.into());
         }
         Err(format!("{LIMIT} {turn} steps without finishing. Type “go on” to continue."))
     }
@@ -1524,6 +1588,16 @@ fn unnumbered(row: &str) -> String {
     parts.collect::<Vec<_>>().join(" | ")
 }
 
+/// What a field is called in the question before sending, and whether it is a part of a date or time: "Month Arrival".
+fn label(e: &El) -> (String, bool) {
+    let name = e.name().trim();
+    match e.kind().as_str() {
+        "incrementor" => name.split_once(' ').map_or((cut(name, 40), false), |(_, of)| (cut(of, 40), true)),
+        "textfield" | "combobox" => (cut(name, 40), false),
+        _ => Default::default(),
+    }
+}
+
 fn tail(s: &str) -> String {
     s.chars().skip(s.chars().count().saturating_sub(500)).collect()
 }
@@ -1575,5 +1649,13 @@ mod tests {
             "Loft [1] [2]. Best [2026] [so far] [2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x#:~:text=thin%20%2Awalls%2A))"
         );
         assert_eq!(proven("items[0] and [1]", &[]), "items[0] and [1]");
+    }
+
+    #[test]
+    fn the_parts_of_a_date_are_one_field() {
+        let el = |role: &str, title: &str| El { role: role.into(), title: title.into(), ..El::default() };
+        assert_eq!(label(&el("AXIncrementor", "Month Day of arrival")), ("Day of arrival".into(), true));
+        assert_eq!(label(&el("AXIncrementor", "Guests")), ("Guests".into(), false));
+        assert_eq!(label(&el("AXTextArea", "Reply to Grace")), (String::new(), false));
     }
 }

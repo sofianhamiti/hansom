@@ -374,7 +374,7 @@ struct BarView: View {
     private func paused(_ goesOn: Int?) -> some View {
         small {
             Face(mood: .paused, size: 22)
-            Text(goesOn.map { "Continues in \($0) s" } ?? "Paused").font(.system(size: 13, weight: .medium).monospacedDigit()).lineLimit(1)
+            Text(goesOn.map { "Continues in \($0) s" } ?? "Paused. Press Continue").font(.system(size: 13, weight: .medium).monospacedDigit()).lineLimit(1)
             Spacer(minLength: 0)
             Button("Change…", action: bar.change).buttonStyle(Filled(quiet: true))
             Button("Continue", action: worker.goOn).buttonStyle(Filled())

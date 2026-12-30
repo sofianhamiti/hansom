@@ -1,6 +1,6 @@
 <p><img src="assets/title.svg" width="100%" alt="Sit back. Hansom drives your Mac. Ask Hansom yourself, or let your agents ask. It uses your mouse and keyboard in the apps you choose. Move the mouse to take over."></p>
 
-<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.24 · Apple silicon, macOS 14 or later</sub></div>
+<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.25 · Apple silicon, macOS 14 or later</sub></div>
 
 <p><img src="assets/hero.svg" width="100%" alt="A drawn example: Hansom fills in a café's booking page, asks before it presses Book now, then puts the booking in the calendar."></p>
 
@@ -19,7 +19,7 @@ A simple question takes about 5 seconds. Research takes half a minute to four mi
 ## Install
 
 1. [Download Hansom](https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg), open the file and drag Hansom into Applications.
-2. Open it. Apple hasn't checked Hansom, so macOS will say it "could not verify" it. If you trust this download, press **Done**, then go to **System Settings > Privacy & Security** and press **Open Anyway** and confirm that you want to open it.
+2. Open it. macOS says it was downloaded from the internet and that Apple checked it for malicious software. Press **Open**.
 3. Allow **Accessibility**, so Hansom can read what is in an app and click and type for you, and **Screen Recording**, so it can see the app. Hansom opens the two lists one after the other, and you drag its icon into each. It restarts once.
 4. Choose your AI provider and connect your own account: Amazon Bedrock, Anthropic, Google Gemini, Microsoft Azure, OpenAI (also with a ChatGPT plan), OpenRouter, or a gateway such as LiteLLM. Or use a model on your Mac, with Ollama or LM Studio: then the AI runs on your Mac, but small models make more mistakes. Gemini, Azure, LM Studio and gateways are new, and we have not tried them with a real account or model yet: [tell us](https://github.com/sofianhamiti/hansom/issues/new/choose) how it goes. A simple task costs about 1 US cent with the model we test on, a search through many pages 15 to 30.
 5. Turn on your browser, or any other app it may use. Then start your first task.
@@ -27,13 +27,7 @@ A simple question takes about 5 seconds. Research takes half a minute to four mi
 There is no Hansom account and no telemetry.
 
 <details>
-<summary>Use Terminal instead of Open Anyway, or connect a gateway</summary>
-
-After dragging Hansom into Applications, this opens it without the warning:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Hansom.app && open /Applications/Hansom.app
-```
+<summary>Connect a gateway</summary>
 
 For LiteLLM or any other gateway that speaks OpenAI's chat format, choose **Other** in step 4. Enter its https address, usually ending in `/v1`, its key and a model that can see pictures. We test with GPT-6.1 Sol on Bedrock.
 

@@ -38,9 +38,11 @@ else
   # Read before local-identity.sh, which adds its keychain when it makes it.
   OLD="$(keychains)"
   trap 'printf "%s\n" "$OLD" | set_keychains' EXIT
-  ID="$(./local-identity.sh)"
+  ID="$(./local-identity.sh)" STAMP=--timestamp=none
+  # A release: HANSOM_IDENTITY names the Developer ID certificate in that keychain. Apple wants a time stamp.
+  [ -z "${HANSOM_IDENTITY:-}" ] || { ID="$HANSOM_IDENTITY"; STAMP=--timestamp; }
   printf '%s\n%s\n' "$OLD" "$KC" | set_keychains
-  sign() { codesign --force --options runtime --timestamp=none --keychain "$KC" --sign "$ID" "$@"; }
+  sign() { codesign --force --options runtime $STAMP --keychain "$KC" --sign "$ID" "$@"; }
 fi
 sign --identifier local.hansom.harness "$APP/Contents/Resources/hansom-harness"
 sign --entitlements Resources/Hansom.entitlements "$APP"

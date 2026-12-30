@@ -57,9 +57,10 @@ struct Snapshot: Equatable {
 
     func still(_ now: Snapshot) -> Bool {
         let (a, b) = (frame, now.frame)
-        // The day and the year move a little when the month before them is filled in.
-        let far = role == "AXIncrementor" ? 12.0 : 1
-        return role == now.role && names == now.names && [a.minX - b.minX, a.minY - b.minY, a.width - b.width, a.height - b.height].allSatisfy { abs($0) <= far }
+        // The day and the year move along the line when the month before them is filled in, further when the page is zoomed in.
+        let along = role == "AXIncrementor" ? 150.0 : 1, far = role == "AXIncrementor" ? 12.0 : 1
+        return role == now.role && names == now.names && [a.minX - b.minX, a.width - b.width].allSatisfy { abs($0) <= along }
+            && [a.minY - b.minY, a.height - b.height].allSatisfy { abs($0) <= far }
     }
 }
 
