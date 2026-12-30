@@ -470,7 +470,8 @@ impl List {
     /// The address of the page, to open it again.
     pub fn address(&self) -> Option<String> {
         let shown = self.place()?;
-        let own = ["localhost", "127.0.0.1"].iter().any(|h| shown.starts_with(h));
+        let name = shown.split(['/', ':']).next().unwrap_or("");
+        let own = ["localhost", "127.0.0.1"].contains(&name) || name.ends_with(".localhost");
         let url = match shown.split_once("://") {
             Some(_) => shown.to_string(),
             None => format!("{}://{shown}", if own { "http" } else { "https" }),

@@ -437,7 +437,7 @@ fn sends(c: &Cmd, l: &Look, returns: bool) -> Option<String> {
         _ => false,
     };
     let place = l.on.map(El::describe).unwrap_or_default();
-    yes.then(|| format!("{}\t{}\t{}", l.apps.first().map_or("", |a| a), plain(&place), text.trim()))
+    yes.then(|| format!("{}\t{}\t{}", l.apps.first().map_or("", |a| a), plain(&place), text.trim().replace('\t', "\n")))
 }
 
 #[cfg(test)]

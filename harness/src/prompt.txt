@@ -61,6 +61,7 @@ read                         (after a step that opens a page: keep the text of t
 - #N are numbers in the current list only. Use names for anything that appears later, and only names you know: from the task, the notes, or because the name is the thing itself (a place, a button "Search"). Do not guess field names or banners on a page you have not seen: stop there and you get its list.
 - After typing in a search box, also write the press of the suggestion by its name, in the same reply. type #N and fill replace what a one-line field holds; in a text area they add to it.
 - Always type with the number of the field (type #N "text"), never a bare type: it must be known where the text goes. To replace all of a text area: press #N, press cmd+a, type #N "text". To add at its end: press #N, press cmd+down, type #N "text".
+- A date field in parts (incrementor "Month", "Day", "Year"): one type #N line for each part, never key by key: after two digits it goes to the next part by itself.
 - To go to an address or search the web: type #N "text" with the number of the address field (no cmd+l first), then press return.
 - press "name" also works for a link or button named in the text above or below the visible part: it is scrolled to.
 - Earlier screens are gone: you know only what this message says. Before you leave a page or scroll away from a fact the task needs, keep it with a note line, with what it settles: note "best of page 1: Hotel Luna, 120 a night".
