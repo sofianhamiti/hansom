@@ -67,6 +67,11 @@ final class FakeVoice: Voice {
         worker.harness.got(["type": "end", "ok": ok, "text": text])
     }
     func settle(_ seconds: Double = 0.08) async throws { try await Task.sleep(for: .seconds(seconds)) }
+    /// As long as a slow Mac needs, then a moment more for what must not happen.
+    func settle(until met: () -> Bool) async throws {
+        for _ in 0..<300 where !met() { try await settle(0.01) }
+        try await settle()
+    }
     /// The end of the text can be seen, in the field and in the bar, and the caret is there.
     func seesTheEnd() throws -> Bool {
         let editor = try #require(editor), field = try #require(editor.superview), all = try #require(bar.contentView)
@@ -240,7 +245,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.bar.listen()
         #expect(desk.bar.with("in Lis") == "a flat in Lis")
         desk.bar.clickElsewhere()
-        try await desk.settle()
+        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon" })
         #expect(desk.bar.model.text == "a flat in Lisbon" && !desk.bar.isVisible && desk.worker.phase == .idle)
         // Return, then Cancel: the next recording does not start by itself.
         desk.bar.open()
@@ -252,7 +257,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         #expect(desk.bar.model.text == "a flat in Lisbon" && desk.bar.isVisible)
         desk.bar.listen()
         desk.bar.heard(start: false)
-        try await desk.settle(0.15)
+        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon" })
         #expect(desk.worker.phase == .idle && desk.bar.model.text == "a flat in Lisbon in Lisbon")
         // Elsewhere before the last words are read, a Return that was typed starts nothing.
         desk.bar.listen()
@@ -260,19 +265,19 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.press(36, [], "\r")
         desk.bar.clickElsewhere()
         desk.bar.open()
-        try await desk.settle(0.15)
+        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon" })
         #expect(desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon" && desk.worker.phase == .idle)
         // A letter, then Send: the letter is there, and nothing has started without it.
         desk.bar.listen()
         desk.press(29, [], "0")
         desk.bar.heard(start: true)
-        try await desk.settle(0.2)
+        try await desk.settle(until: { desk.bar.model.text.hasSuffix("in Lisbon0") })
         #expect(desk.bar.model.text.hasSuffix("in Lisbon0") && desk.worker.phase == .idle)
         // A letter, then Return: both, in this order.
         desk.bar.listen()
         desk.press(29, [], "1")
         desk.press(36, [], "\r")
-        try await desk.settle(0.2)
+        try await desk.settle(until: { desk.worker.phase != .idle })
         #expect(desk.bar.model.text.hasSuffix("in Lisbon1"))  // sent, and given back as no AI is set up
         #expect(desk.worker.phase != .idle)
         desk.voice.problem = "No microphone was found."
