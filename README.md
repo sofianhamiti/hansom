@@ -1,6 +1,6 @@
 <p><img src="assets/title.svg" width="100%" alt="Sit back. Hansom drives your Mac. Ask Hansom yourself, or let your agents ask. It uses your mouse and keyboard in the apps you choose. Move the mouse to take over."></p>
 
-<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.26 · Apple silicon, macOS 14 or later</sub></div>
+<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.27 · Apple silicon, macOS 14 or later</sub></div>
 
 <p><img src="assets/hero.svg" width="100%" alt="A drawn example: Hansom fills in a café's booking page, asks before it presses Book now, then puts the booking in the calendar."></p>
 
@@ -60,7 +60,7 @@ Both are in the settings, under **Assistants**. Turn off **Let other assistants 
 
 - **You choose the apps.** All but Finder are off until you turn them on. A browser that is on includes every site you're signed in to.
 - **It's built to ask first** before it deletes, sends, books, pays or signs in. It can miss one, so watch it.
-- **Your AI provider sees what it works on:** your request, and the text and sometimes a picture of the app it is using.
+- **Your AI provider sees what it works on:** your request, the names of the apps you allow, and the text and sometimes a picture of the app it is using.
 - **The rest stays on your Mac:** your voice recording and the task logs, which can hold private text. Your API key is in the Keychain and goes only to your provider.
 
 [Everything it reads, sends and keeps](docs/safety.md)

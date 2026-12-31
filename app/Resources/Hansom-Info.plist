@@ -17,9 +17,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.26</string>
+	<string>0.1.27</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>0.1.27</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/sofianhamiti/hansom/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>7iQV66MLKrs2SPiJGWguLZIBnApByVJxyEqRpgqop3o=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

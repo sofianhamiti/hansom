@@ -54,8 +54,9 @@ final class App: NSObject, NSApplicationDelegate {
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.setAccessibilityLabel("Hansom")
         NSApp.mainMenu = mainMenu()
+        if testTask == nil { _ = updates }
         registerShortcuts()
-        noteFront(NSWorkspace.shared.frontmostApplication)
+        noteFront(NSWorkspace.shared.menuBarOwningApplication)  // the one in front may be Hansom itself by now
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .sink { [weak self] in self?.noteFront($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication) }.store(in: &watching)
         bar.front = { [weak self] in self?.target }
@@ -79,8 +80,18 @@ final class App: NSObject, NSApplicationDelegate {
         } else {
             meetAgents()
             if !settings.works { worker.checkModel() }
+            if !withTheMac {
+                // An agent that opened it for a task is here by then.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in if let self, agents.connections.isEmpty, worker.phase == .idle { ask() } }
+            }
         }
         settings.$agents.sink { [weak self] in if let self { agents.on = $0 && !settings.settingUp } }.store(in: &watching)
+    }
+
+    /// It starts at login: nobody asked to see it.
+    private var withTheMac: Bool {
+        let e = NSAppleEventManager.shared().currentAppleEvent
+        return e?.eventID == kAEOpenApplication && e?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
     /// Not before the user has read about it, at the end of the first start.
@@ -125,6 +136,8 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     // MARK: the bar and the menu-bar icon
+
+    private let guide = Guide()
 
     @objc func ask() {
         if !setUpFirst() { bar.change() }
@@ -247,9 +260,11 @@ final class App: NSObject, NSApplicationDelegate {
 
     func iconMenu() -> NSMenu {
         let m = NSMenu()
-        let last = worker.last.map { !worker.busy && !(bar.isVisible && worker.phase == .answer($0.text)) } ?? false
-        for (title, action, key) in [("New Task", #selector(newTask), ""), ("Last Answer", #selector(lastAnswer), ""), ("Stop", #selector(stop), ""), ("Usage", #selector(showUsage), ""), ("Settings…", #selector(showSettings), ",")] where ["Usage", "Settings…"].contains(title) || (title == "Last Answer" ? last : (title == "Stop") == worker.busy) {
+        for (title, action, key) in [("New Task", #selector(newTask), ""), ("Stop", #selector(stop), ""), ("Usage", #selector(showUsage), ""), ("Settings…", #selector(showSettings), ",")] where ["Usage", "Settings…"].contains(title) || (title == "Stop") == worker.busy {
             m.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+            guard title == "New Task", !settings.settingUp else { continue }
+            let recent = bar.recentMenu()
+            if recent.numberOfItems > 0 { m.addItem(withTitle: "Recent", action: nil, keyEquivalent: "").submenu = recent }
         }
         m.addItem(.separator())
         m.addItem(withTitle: "About Hansom", action: #selector(showAbout), keyEquivalent: "").target = self
@@ -261,11 +276,6 @@ final class App: NSObject, NSApplicationDelegate {
 
     @objc func stop() { worker.stop() }
     @objc func newTask() { if !setUpFirst() { bar.new() } }
-    @objc func lastAnswer() {
-        if setUpFirst() { return }
-        worker.showLast()
-        bar.open()
-    }
 
     static let number = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     /// The window macOS makes itself: icon, name and version.
@@ -274,8 +284,8 @@ final class App: NSObject, NSApplicationDelegate {
         NSApp.orderFrontStandardAboutPanel(options: [.version: ""])  // without the build number
     }
 
-    /// The download page. It needs a sign-in, so Hansom cannot look there by itself.
-    @objc func showUpdates() { NSWorkspace.shared.open(URL(string: "https://github.com/sofianhamiti/hansom/releases/latest")!) }
+    lazy var updates = Updates { [weak self] in self?.bar.model.update = $0 }
+    @objc func showUpdates() { updates.show() }
 
     /// Never shown, but its keys work: copy and paste, and Command+comma.
     func mainMenu() -> NSMenu {
@@ -357,24 +367,22 @@ final class App: NSObject, NSApplicationDelegate {
         let w = NSWindow(contentViewController: starts ? welcome() : tabs)
         (w.styleMask, w.title, w.isReleasedWhenClosed) = ([.titled, .closable], starts ? "Welcome to Hansom" : SettingsView.Page.general.rawValue, false)
         w.toolbarStyle = .preference
+        if starts { (w.titlebarAppearsTransparent, w.titleVisibility) = (true, .hidden) }
         // Next to an app in full screen, System Settings opens on another desktop: what to do goes there too.
         if starts { w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary] }
+        if starts, let page = w.contentViewController?.view { w.setContentSize(page.fittingSize) }  // it has no size yet, and would stand to the right
         w.center()
+        var given = setup.screenGiven
         Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { [weak self] _ in
-            guard let self, w.isVisible else { return }
-            let before = [setup.screen, setup.control, setup.input].filter { $0 }.count, control = setup.control
+            guard let self else { return }
+            guard w.isVisible else { return starts ? guide.show(nil, setup) : () }
+            let before = [setup.screen || given, setup.control, setup.input].filter { $0 }.count, control = setup.control
             setup.refresh()
-            // Beside System Settings, so that both can be seen. Without room for that, over its left: the list is at its right.
-            let over = starts && !setup.allowed && NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
-            if over, w.level != .floating, let all = w.screen?.visibleFrame {
-                let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [], pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                let its = list.first { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }?[kCGWindowBounds as String]
-                let frame = its.flatMap { CGRect(dictionaryRepresentation: $0 as! CFDictionary) } ?? .zero, right = frame.maxX + 12
-                w.setFrameOrigin(NSPoint(x: right + w.frame.width < all.maxX ? right : max(all.minX + 12, frame.minX - w.frame.width - 12), y: w.frame.minY))
-            }
-            w.level = over ? .floating : .normal
+            guide.show(starts && !setup.allowed && !setup.screenGiven ? setup.asks : nil, setup)
+            let news = [setup.screen || setup.screenGiven, setup.control, setup.input].filter { $0 }.count > before
+            given = setup.screenGiven
             // From the first list on to the second, in the same window of System Settings. After the last one, back here.
-            if starts, !control, setup.control, !setup.screen, setup.opened.contains("Accessibility") { setup.allow("ScreenCapture") } else if starts, [setup.screen, setup.control, setup.input].filter({ $0 }).count > before {
+            if starts, !control, setup.control, !setup.screen, setup.opened.contains("Accessibility") { setup.allow("ScreenCapture") } else if starts, news {
                 NSApp.activate(ignoringOtherApps: true)
                 w.orderFrontRegardless()
             }

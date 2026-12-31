@@ -136,7 +136,9 @@ final class Hands {
         if behind, node.role == "AXPopUpButton", job.entry?.element.page == true, Eyes.windows(job.pid).isEmpty, NSRunningApplication(processIdentifier: job.pid)?.bundleIdentifier?.hasPrefix("com.apple.") == false {
             throw Refused("off_target_app: this browser opens no lists while the user is on another desktop. Tell them with say to leave full screen or to go to the browser's desktop, then to ask again")
         }
-        if node.isText {
+        if node.role == "AXComboBox", job.entry?.element.page == true {
+            // Many sites draw their lists as a field to type in: the focus alone opens none of them, only a click does.
+        } else if node.isText {
             // The name of a file in a list says yes to the focus and is still
             // not selected: Delete then took the file selected before. Only a click selects it.
             let took = !node.isInList && focus(node)

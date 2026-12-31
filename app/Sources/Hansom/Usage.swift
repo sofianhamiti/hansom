@@ -22,6 +22,8 @@ struct Usage {
         /// In dollars, by the public prices of the day.
         var cost: Double?
         var good: Bool?, why: String?
+        /// The conversation it is from, and whether another assistant asked.
+        var session: UUID?, agent: Bool?
     }
 
     let file: URL
@@ -58,6 +60,47 @@ struct Usage {
 
     func all() -> [Task] { (try? read().tasks) ?? [] }
 
+    /// Conversations of the user, the newest first.
+    func sessions(_ most: Int) -> [Session] {
+        var found: [UUID] = [], tasks: [UUID: [Task]] = [:]
+        for t in all() where t.agent != true && !t.text.isEmpty {
+            let id = t.session ?? t.id
+            if tasks[id] == nil { found.append(id) }
+            tasks[id, default: []].insert(t, at: 0)
+        }
+        return Array(found.prefix(most)).map { Session(tasks: tasks[$0]!) }
+    }
+
+    /// What it answered, from its log.
+    func answer(_ task: Task) -> String? {
+        guard let log = task.log, let all = try? Data(contentsOf: runs.appendingPathComponent(log)) else { return nil }
+        struct Line: Decodable {
+            struct Value: Decodable { var stringValue: String? }
+            struct Pair: Decodable { var key: String, value: Value }
+            struct Span: Decodable { var name: String, attributes: [Pair] }
+            struct Scope: Decodable { var spans: [Span] }
+            struct Resource: Decodable { var scopeSpans: [Scope] }
+            var resourceSpans: [Resource]
+        }
+        struct Said: Decodable {
+            struct Part: Decodable { var content: String? }
+            var parts: [Part]
+        }
+        for line in all.split(separator: 10).reversed() {
+            guard let spans = try? JSONDecoder().decode(Line.self, from: line).resourceSpans.flatMap(\.scopeSpans).flatMap(\.spans) else { continue }
+            for span in spans.reversed() where span.name.hasPrefix("invoke_agent") {
+                guard let said = span.attributes.first(where: { $0.key == "gen_ai.output.messages" })?.value.stringValue else { continue }
+                return (try? JSONDecoder().decode([Said].self, from: Data(said.utf8)))?.flatMap(\.parts).compactMap(\.content).joined(separator: "\n")
+            }
+        }
+        return nil
+    }
+
+    func delete(_ session: Session) {
+        for log in session.tasks.compactMap(\.log) { try? FileManager.default.removeItem(at: runs.appendingPathComponent(log)) }
+        clean()
+    }
+
     /// Those whose log is gone go too.
     func clean() {
         guard let (kept, gone) = try? read(), gone else { return }
@@ -69,6 +112,26 @@ struct Usage {
     /// Provider > model > dollars for a million tokens: in, out, from the cache, into it.
     fileprivate static let prices: [String: [String: [Double]]] = Bundle.main.url(forResource: "prices", withExtension: "json")
         .flatMap { try? JSONDecoder().decode([String: [String: [Double]]].self, from: Data(contentsOf: $0)) } ?? [:]
+}
+
+/// One conversation: its tasks, the oldest first.
+struct Session {
+    let tasks: [Usage.Task]
+    /// The last answer, when there is no log of it.
+    var said: String?
+    var id: UUID { tasks[0].session ?? tasks[0].id }
+    var at: Date { tasks.last!.at }
+    var day: String { Calendar.current.isDateInToday(at) ? "Today" : Calendar.current.isDateInYesterday(at) ? "Yesterday" : "Earlier" }
+    /// The first request, in one line.
+    var line: String { tasks[0].title.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+    /// For a menu.
+    var title: String {
+        line.count > 48 ? line.prefix(47).trimmingCharacters(in: .whitespaces) + "…" : line
+    }
+    /// What was asked and answered, each time.
+    func turns(_ usage: Usage) -> [(task: Usage.Task, answer: String)] {
+        tasks.filter { $0.end == .finished }.compactMap { t in (usage.answer(t) ?? (t.id == tasks.last?.id ? said : nil)).map { (t, $0) } }
+    }
 }
 
 extension Usage.Task {

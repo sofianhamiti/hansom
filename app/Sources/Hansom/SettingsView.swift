@@ -88,7 +88,7 @@ struct SettingsView: View {
             }
         } label: {
             switch setup.model {
-            case .unknown: Text(setup.signingIn != nil || setup.loggingIn != nil ? "Finish in your browser" : settings.filledIn ? "Not checked yet" : settings.signedIn ? "Choose a model" : [.other, .azure].contains(settings.provider) && settings.address.isEmpty ? "No address yet" : settings.plan ? "Hansom did not find Codex" : settings.provider == .openrouter || settings.provider == .bedrock && settings.aws == .browser ? "Not signed in" : "No key yet").foregroundStyle(.secondary)
+            case .unknown: Text(setup.fetched.map { "Getting OpenAI’s sign-in, \(Int($0 * 100))%" } ?? (setup.signingIn != nil || setup.loggingIn != nil ? "Finish in your browser" : settings.filledIn ? "Not checked yet" : settings.signedIn ? "Choose a model" : [.other, .azure].contains(settings.provider) && settings.address.isEmpty ? "No address yet" : settings.plan ? "Not signed in" : settings.provider == .openrouter || settings.provider == .bedrock && settings.aws == .browser ? "Not signed in" : "No key yet")).foregroundStyle(.secondary)
             case .checking: Text("Checking…").foregroundStyle(.secondary)
             case .ok: Label { Text("Connected") } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
             case .problem(let why): Label { Text(why).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
@@ -106,12 +106,12 @@ struct SettingsView: View {
                 Button(setup.model == .ok || settings.signedIn ? "Sign In Again…" : "Sign In…", action: setup.signInToAWS)
             }
         } else if settings.plan {
-            if setup.loggingIn != nil { Button("Cancel Sign-In", action: setup.cancelLogin) } else if !setup.signedOut {
+            if setup.busy { Button("Cancel Sign-In", action: setup.cancelLogin) } else if !setup.signedOut {
                 Button("Sign Out…") { now.leaves = true }.alert("Sign out of ChatGPT?", isPresented: $now.leaves) {
                     Button("Sign Out", role: .destructive, action: setup.signOutOfChatGPT)
                     Button("Cancel", role: .cancel) {}
                 } message: { Text("Codex on this Mac is signed out too. The ChatGPT app and website stay signed in.") }
-            } else if Settings.codex != nil { Button("Sign In…", action: setup.signInToChatGPT) }
+            } else { Button("Sign In…", action: setup.signInToChatGPT) }
         } else if settings.provider == .local {
             if settings.runner.app == nil, setup.model != .ok { Link("Get \(settings.runner.name)", destination: URL(string: settings.runner.page)!) } else if case .problem = setup.model { Button("Open \(settings.runner.name)") { setup.openRunner(then: list) } }
         } else if settings.provider == .openrouter {
@@ -171,7 +171,7 @@ struct SettingsView: View {
                     Text("API key").tag(false)
                 } label: {
                     Text("Sign in with")
-                    if settings.chatGPT { Text("Uses OpenAI’s [Codex](\(Setup.getCodex.absoluteString)) on this Mac and the data settings of your ChatGPT account. Hansom never sees your sign-in.").foregroundStyle(Color.hint) }
+                    if settings.chatGPT, short { Text("Opens your browser." + (Settings.codex == nil ? " Downloads OpenAI’s Codex first, 120 MB." : "")).foregroundStyle(Color.hint) } else if settings.chatGPT { Text("You sign in at OpenAI, in your browser. Hansom never sees your password." + (Settings.codex == nil ? " The first time, Hansom downloads OpenAI’s own program for this, called Codex (120 MB)." : " It goes through Codex, OpenAI’s own program on this Mac.") + " The data settings of your ChatGPT account apply.").foregroundStyle(Color.hint) }
                 }
             }
             if !settings.address.isEmpty {
@@ -238,6 +238,7 @@ struct SettingsView: View {
             LabeledContent("Task logs folder") { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Harness.logs.appendingPathComponent("runs")]) } }
         }
         Section {
+            if let on = app.updates.on { Toggle("Look for a new version once a day", isOn: Binding { app.updates.on ?? on } set: { app.updates.on = $0 }) }
             LabeledContent {
                 Button("Check for Updates…") { app.showUpdates() }
             } label: {
@@ -245,7 +246,7 @@ struct SettingsView: View {
                     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 32, height: 32).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Version \(App.number)")
-                        Text("Opens the page with the newest version.").font(.callout).foregroundStyle(.secondary)
+                        Text(app.updates.on == nil ? "Opens the page with the newest version." : "A new one installs with one click.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }

@@ -23,7 +23,8 @@ final class Agents {
     static func allowed(_ store: UserDefaults = .standard) -> Bool { store.object(forKey: "agents") == nil || store.bool(forKey: "agents") }
 
     private let worker: Worker
-    private var listener: NWListener?, connections: [NWConnection] = []
+    private var listener: NWListener?
+    private(set) var connections: [NWConnection] = []
 
     init(worker: Worker) { self.worker = worker }
 

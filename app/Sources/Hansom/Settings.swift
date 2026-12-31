@@ -17,7 +17,7 @@ final class Settings: ObservableObject {
         Provider.bedrock.rawValue: [("us.openai.gpt-6.1-sol", "GPT-6.1 Sol (recommended)"), ("us.openai.gpt-6.2-sol", "GPT-6.2 Sol"),
                    ("us.openai.gpt-6.1-terra", "GPT-6.1 Terra"), ("us.anthropic.claude-sonnet-5-6", "Claude Sonnet 5.6")],
         Provider.openai.rawValue: [("gpt-6.1-sol", "GPT-6.1 Sol (recommended)"), ("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6.1-terra", "GPT-6.1 Terra")],
-        "ChatGPT": [("default", "Default (chosen by Codex)")],
+        "ChatGPT": [("default", "Default (chosen by OpenAI)")],
         Provider.anthropic.rawValue: [("claude-sonnet-5-6", "Claude Sonnet 5.6")],
         Provider.openrouter.rawValue: [("openai/gpt-6.1-sol", "GPT-6.1 Sol (recommended)"), ("openai/gpt-6.2-sol", "GPT-6.2 Sol"), ("openai/gpt-6.1-terra", "GPT-6.1 Terra"),
                       ("anthropic/claude-sonnet-5.6", "Claude Sonnet 5.6")],
@@ -109,7 +109,7 @@ final class Settings: ObservableObject {
         store.register(defaults: ["region": "us-east-1", "talk": [kVK_RightOption, 0]])
         func text(_ name: String) -> String { store.string(forKey: name) ?? "" }
         let provider = Provider(rawValue: text("provider")) ?? .bedrock
-        let chatGPT = store.object(forKey: "chatgpt") as? Bool ?? (store.object(forKey: "works") == nil && Self.codex != nil)  // easier than a key, for who starts now
+        let chatGPT = store.object(forKey: "chatgpt") as? Bool ?? (store.object(forKey: "works") == nil)  // easier than a key, for who starts now
         (self.provider, self.chatGPT) = (provider, chatGPT)
         let local = Self.runners.first { $0.name == text("runner") } ?? Self.runners.first { $0.app != nil } ?? Self.runners[0]
         runner = local
@@ -210,12 +210,13 @@ final class Settings: ObservableObject {
     }
     /// What to do first, for who presses Check Connection.
     var missing: String? {
-        filledIn ? nil : signedIn ? "Choose a model first." : (provider == .other || provider == .azure) && address.isEmpty ? (provider == .azure && !azureAddress.isEmpty ? "This is not an Azure address. Copy the endpoint from your Azure resource." : "Add the address first.") : plan ? "Install Codex first." : "Paste your API key first."
+        filledIn ? nil : signedIn ? "Choose a model first." : (provider == .other || provider == .azure) && address.isEmpty ? (provider == .azure && !azureAddress.isEmpty ? "This is not an Azure address. Copy the endpoint from your Azure resource." : "Add the address first.") : plan ? "Sign in first." : "Paste your API key first."
     }
     /// The user's own Codex, also the one that comes with the ChatGPT app: it signs in and asks, and Hansom never sees that sign-in.
+    static let codexFolder = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Hansom/Codex")
     static var codex: String? {
         let home = NSHomeDirectory(), app = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"
-        return [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", home + "/.npm-global/bin", home + "/.volta/bin", home + "/.bun/bin", app, home + app].map { $0 + "/codex" }.first(where: FileManager.default.isExecutableFile)
+        return [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", home + "/.npm-global/bin", home + "/.volta/bin", home + "/.bun/bin", app, home + app, codexFolder.path].map { $0 + "/codex" }.first(where: FileManager.default.isExecutableFile)
     }
     var filledIn: Bool { picked && !model.isEmpty && signedIn }
 

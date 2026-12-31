@@ -49,6 +49,8 @@ final class Worker: ObservableObject {
     private var readingFocus = false, focusAgain = false, stateSent: NSDictionary?
     private var held: [String] = [], lastRun: Int?  // the last step that was done
     /// Only a step that began with the app in front can be what brought another one forward.
+    /// It did something in this task.
+    var began: Bool { steps > stepsAtStart }
     private var mayFollow = false, steps = 0, stepsBefore = 0
 
     /// The agent that gave the task; nil: the user did.
@@ -61,6 +63,10 @@ final class Worker: ObservableObject {
     private(set) var last: (text: String, talk: Int)?
     /// What the last answer took.
     @Published private(set) var task: Usage.Task?
+    /// The conversation, in Usage; and what was said in one that was opened again, which the harness does not know.
+    private var session = UUID(), before: [[String]] = []
+    /// The next words are about the answer that is there.
+    var goesOn: Bool { known || !before.isEmpty }
     /// What the harness said of the task under way; those that were stopped, until it has answered so many stops.
     private var spent: [String: Any] = [:]
     var record: Usage.Task?, late: [(task: Usage.Task, stops: Int)] = []
@@ -116,14 +122,14 @@ final class Worker: ObservableObject {
     /// A new task, a change to the one under way, or more after an answer.
     func ask(_ text: String, in front: NSRunningApplication, for agent: UUID? = nil) {
         self.agent = agent
-        if talksTo != connection { known = false }
+        if talksTo != connection { (known, before) = (false, []) }
         let more = busy && known, current = busy && app?.isTerminated == false ? app : nil
         if case .paused = phase {} else if busy { halt() }
         if more { if phase != .working { resumed() } } else {  // nothing of another conversation counts for this one
             note(.stopped)
             (started, spent) = (Date(), [:])
         }
-        begin(["type": "task", "text": text, "new": !known, "instead": phase == .stopped, "more": more], in: current ?? front)
+        begin(["type": "task", "text": text, "new": !known, "before": known ? [] : before, "instead": phase == .stopped, "more": more], in: current ?? front)
     }
 
     func goOn() {
@@ -152,9 +158,16 @@ final class Worker: ObservableObject {
         }
         do { try tellSettings() } catch { return end(.problem("Part of Hansom is missing. Install Hansom again.")) }
         Keys.readLayout()
-        record = record ?? Usage.Task(at: started, settings: setup.settings)  // from here on the harness knows of it
-        harness.send(message.merging(["today": Date().formatted(date: .complete, time: .omitted), "off": off ? name : "", "browsers": Self.browsers, "log": Harness.keep() != 0]) { a, _ in a })
-        if message["new"] as? Bool == true { talk += 1 }
+        if message["new"] as? Bool == true {
+            talk += 1
+            if before.isEmpty { session = UUID() } else { last?.talk = talk }
+            before = []
+        }
+        if record == nil {  // from here on the harness knows of it
+            record = Usage.Task(at: started, settings: setup.settings)
+            (record!.session, record!.agent) = (session, agent == nil ? nil : true)
+        }
+        harness.send(message.merging(["today": Date().formatted(date: .complete, time: .omitted), "off": off ? name : "", "browsers": Self.browsers, "apps": Access().names, "log": Harness.keep() != 0]) { a, _ in a })
         (known, connection, asked, ignoreMovesUntil) = (true, talksTo, nil, agent == nil ? now() + 1 : 0)  // the hand that pressed Return or Continue still moves
         (phase, doing, self.app, visited, stepsAtStart, goesOnThere) = (.working, "Starting", app, false, steps, false)
         stayAwake()
@@ -281,6 +294,9 @@ final class Worker: ObservableObject {
             resumed()
             phase = .working
             pause(moved: false)
+        // They move the pill out of the way: it goes on by itself.
+        case (.working, .clicked) where overBar(): pause(moved: true)
+        case (.paused, .clicked) where overBar(): stillSince = now()
         // Before its first step there is nothing to take over: it waits until they are done, and then begins.
         case (.working, .acted), (.working, .typed), (.working, .clicked): pause(moved: steps == stepsAtStart)
         case (.working, .escaped): pause(moved: false)
@@ -311,7 +327,7 @@ final class Worker: ObservableObject {
     /// The next task is a new one.
     func forget() {
         stop()
-        (known, agent, phase) = (false, nil, .idle)
+        (known, before, agent, phase) = (false, [], nil, .idle)
         readQueue.async { WakeUp.undo() }
     }
 
@@ -319,6 +335,40 @@ final class Worker: ObservableObject {
     func showLast() {
         guard !busy, let last else { return }
         (known, agent, wants, phase) = (last.talk == talk && talksTo == connection, nil, nil, .answer(last.text))
+    }
+
+    /// What the user asked, the newest first; without logs, only the last one.
+    func recent(_ most: Int) -> [Session] {
+        var all = Usage(harness.logs).sessions(most)
+        if let task, let last {
+            let its = all.firstIndex { $0.id == task.session ?? task.id }
+            if its.map({ all[$0].at < task.at }) != false { all.insert(Session(tasks: (its.map { all.remove(at: $0).tasks } ?? []) + [task], said: last.text), at: 0) }
+        }
+        return Array(all.prefix(most))
+    }
+
+    /// One of those again; false if it has no answer. More about it goes only to the provider it was said to.
+    func show(_ old: Session) -> Bool {
+        guard !busy else { return false }
+        if let last, let task, (task.session ?? task.id) == old.id, old.tasks.last?.id == task.id, last.talk == talk, talksTo == connection {
+            showLast()
+            return true
+        }
+        let turns = old.turns(Usage(harness.logs))
+        guard let (took, answer) = turns.last else { return false }
+        (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1), took)  // the harness has another one
+        before = took.provider == Usage.Task(at: Date(), settings: setup.settings).provider ? turns.map { [$0.task.text, $0.answer] } : []
+        phase = .answer(answer)
+        return true
+    }
+
+    /// Everything kept of it; true if it was the one that is shown or goes on.
+    func delete(_ old: Session) -> Bool {
+        let mine = task.map { ($0.session ?? $0.id) == old.id } == true || !busy && session == old.id
+        if mine, !busy { forget() }
+        if mine { (last, task) = (nil, nil) }
+        Usage(harness.logs).delete(old)
+        return mine
     }
 
     /// The permission that is not there (any more), as far as macOS tells.
