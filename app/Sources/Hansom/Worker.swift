@@ -280,9 +280,14 @@ final class Worker: ObservableObject {
             resumed()
             phase = .working
             pause(moved: false)
-        case (.working, .acted), (.working, .typed), (.working, .escaped), (.working, .clicked): pause(moved: false)
+        // Before its first step there is nothing to take over: it waits until they are done, and then begins.
+        case (.working, .acted), (.working, .typed), (.working, .clicked): pause(moved: steps == stepsAtStart)
+        case (.working, .escaped): pause(moved: false)
         case (.paused, .moved): stillSince = now()
-        case (.paused, .acted), (.paused, .typed), (.paused, .escaped), (.paused, .clicked): phase = .paused(goesOn: nil)  // they are doing something themselves
+        case (.paused, .acted), (.paused, .typed), (.paused, .clicked):
+            stillSince = now()
+            phase = .paused(goesOn: steps == stepsAtStart ? 3 : nil)  // else they are doing something themselves
+        case (.paused, .escaped): phase = .paused(goesOn: nil)
         default: break
         }
     }
