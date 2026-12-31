@@ -263,7 +263,9 @@ impl App {
                 m["label"] = name.into();
             }
         }
-        let r = self.request(id, Some(30), m).await.ok_or("no answer from the app")?;
+        // macOS may ask the user before it opens a folder.
+        let most = if matches!(c.what, Do::Open(_)) { 80 } else { 30 };
+        let r = self.request(id, Some(most), m).await.ok_or("no answer from the app")?;
         if r["ok"] == true {
             Ok((r["at"].as_f64().unwrap_or(0.0), r["app"].as_str().map(Into::into)))
         } else {

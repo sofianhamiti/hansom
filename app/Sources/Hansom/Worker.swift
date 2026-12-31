@@ -262,6 +262,7 @@ final class Worker: ObservableObject {
             }
             return
         }
+        if phase == .working, opening, act != .escapedTwice, Opener.macOSAsks { return }  // they answer macOS, and it goes on
         // They asked from the app they work in and go on there: nothing was done in it yet, or another one is being opened.
         let away = opening && self.app?.bundleURL.map(Opener.isBrowser) != true  // a new tab would get what they type
         if Behind.on, phase == .working, away || steps == stepsAtStart, act != .escapedTwice, !(act == .clicked && overStop()) {
@@ -406,6 +407,7 @@ final class Worker: ObservableObject {
         switch phase {
         case .working:
             eyes?.look()
+            if opening, Opener.macOSAsks { doing = "macOS asks you: allow it?" }
             if now() >= readAgainAt { read() }
             tellState()
             if let since = lookingSince, now() > since + 10 {

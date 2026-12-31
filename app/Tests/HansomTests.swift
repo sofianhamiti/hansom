@@ -56,9 +56,10 @@ private func entry(_ role: String, _ title: String, x: Int = 0, y: Int, layer: S
     #expect(a.still(b))
     b.frame.origin.x = 12
     #expect(!a.still(b))
+    #expect(a.still(b, alone: true))  // the only one with its name: the page moved it
     b = a
     b.names = ["Delete"]
-    #expect(!a.still(b))
+    #expect(!a.still(b) && !a.still(b, alone: true))
 }
 
 @Test func aPictureChangesOnlyWhereItChanges() {

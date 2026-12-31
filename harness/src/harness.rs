@@ -2,7 +2,7 @@
 //! still comes in, wait for the screen to settle, look again.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -25,15 +25,6 @@ const REJECTED: &str = "Your last line was rejected and did not run; re-check th
 const TURNS: u32 = 100;
 const MAX_TIME: Duration = Duration::from_secs(900);
 
-/// The same from the same screen so often is going round.
-const SAME: u32 = 3;
-
-/// So many new windows or tabs in a row are a mistake.
-const NEWS: u32 = 4;
-/// The same steps at the same address, whatever else moves on the screen: it is told so, and later stopped.
-const ROUNDS: (u32, u32) = (4, 8);
-/// Replies one after the other that only look: the same.
-const STARES: (u32, u32) = (4, 8);
 const STUCK: &str = "Stopped: Hansom kept repeating the same steps. Say what to do differently.";
 
 /// The longest a line waits for its control; or this long after the last
@@ -97,6 +88,10 @@ const SITES: [Site; 3] = [
 ];
 const OTHER_AGENT: &str = "Another AI agent (Claude Code, Codex, in its own app, in T3 Code or in a terminal) is used like any app: put in its message what the user wants and every fact it needs, it does not see your screen. When it asks for permission or approval, never answer: that is for the user. When your message is sent and it has started, write done and say where it runs; wait for its result only when the user asked for that.";
 const LIMIT: &str = "Stopped after";
+/// So many replies in a row may only look, or only wait.
+const LOOKS: (u32, u32) = (6, 40);
+/// The place of those that did nothing: no address is like it.
+const NOWHERE: &str = "\0";
 /// The names of Finder: Chinese and Arabic Macs have their own, all other languages say Finder.
 const FINDER: [&str; 3] = ["Finder", "访达", "فايندر"];
 const ASK_THEM: &str = "Ask one at most once per task, for a broad question when you do not know which pages to open. If the task names a site, go there; for a simple fact do a normal search. Write only the question, nothing from the user's files, mail or screen; when it waits in the field, press return. While the site is still writing, reply only wait 3000 (here wait is allowed). Note its best candidates as from the AI site, then open the real pages and check there what the answer depends on. In the answer flag what you could not confirm outside the AI site. If the site wants a sign-in or proof of being human, do a normal search.";
@@ -182,11 +177,6 @@ pub struct Memory {
     said: Vec<String>,
     sent: Vec<String>,
     screens: Screens,
-    /// How often it did the same from the same screen, and what of that it did too often.
-    circles: HashMap<(u64, Vec<String>), u32>,
-    /// The same by address: a clock or a spinner makes every screen a new one.
-    rounds: HashMap<(String, Vec<String>), u32>,
-    round: Vec<String>,
     /// The line under way, and what it sends.
     running: Option<(String, Option<String>)>,
     feedback: Vec<String>,
@@ -203,7 +193,7 @@ impl Memory {
                 format!("the user stopped it. Done by then: {}", if did.is_empty() { "nothing" } else { &did }),
             ));
         }
-        self.answer.take_if(|(_, why)| why.starts_with(LIMIT)); // "go on": it was not the end
+        self.answer.take_if(|(_, why)| why.starts_with(LIMIT) || why.starts_with(STUCK)); // "go on": it was not the end
         if let Some((ok, answer)) = self.answer.take() {
             let answer = if ok { answer } else { format!("a problem: {answer}") };
             let (earlier, notes) = (std::mem::take(&mut self.earlier), std::mem::take(&mut self.notes));
@@ -250,10 +240,8 @@ struct Turn {
     actions: Vec<String>,
     typed: bool,
     submits: bool,
-    /// Lines not run because they ran before, twice.
-    blocked: usize,
-    /// The person said yes to a step.
-    approved: bool,
+    /// The screen it answered to.
+    key: Option<u64>,
     refused: bool,
     lines: usize,
     waited: bool,
@@ -280,16 +268,15 @@ struct Run {
     kept: Vec<Rc<List>>,
     troubled: u32,
     recoveries: u32,
-    refused_turns: u32,
-    idle: u32,
-    stares: u32,
+    /// How often it did the same at the same address, and the screens it did it from.
+    times: HashMap<(String, String), u32>,
+    seen: HashSet<u64>,
+    /// The button or link pressed last, and what was on screen then.
+    pressed: Option<(String, Vec<String>, u32)>,
+    /// What it did the turn before.
+    before: Vec<String>,
     /// It was asked once for the answer that its done left out.
     untold: bool,
-    repeats: u32,
-    /// New windows or tabs opened one after the other, with nothing done in them.
-    news: u32,
-    before: Vec<String>,
-    before_done: bool,
     /// The field that has the keyboard, when a step of ours put it there.
     focus: Option<El>,
     pointer: Option<(i64, i64)>,
@@ -414,37 +401,34 @@ impl Harness {
         name.map_or(c.raw.clone(), |(n, d)| c.raw.replacen(&format!("#{n}"), &d, 1))
     }
 
-    /// Ran in the last two turns already.
-    fn repeats(&self, c: &Cmd, list: Lists<'_>) -> bool {
-        let r = &mut *self.r.borrow_mut();
-        let t = &mut r.t;
+    fn acted(&self, c: &Cmd, list: Lists<'_>) {
+        let t = &mut self.r.borrow_mut().t;
         t.actions.push(Self::named(c, list));
         if let Do::Type(..) = c.what {
-            t.typed = true;
-            t.submits = c.text().contains(['\n', '\t']);
+            (t.typed, t.submits) = (true, c.text().contains(['\n', '\t']));
         } else if t.typed && c.has_key(&["return", "tab"]) {
             t.submits = true;
         }
-        r.repeats >= 1 && r.before.starts_with(&t.actions)
     }
 
     async fn step(&self, c: &Cmd, f: &Rc<Frame>, list: Lists<'_>) -> Did {
         let app = &self.app;
-        if c.acts() && self.repeats(c, list) {
-            self.r.borrow_mut().t.blocked += 1;
-            self.note_line(c, "skipped: the same action already ran in the last two turns");
-            return Did::Ok;
-        }
         if c.acts() {
-            let news = if c.opens_new() { self.r.borrow().news + 1 } else { 0 };
-            self.r.borrow_mut().news = news;
-            if news == 2 {
-                return self.deny(format!("{} was not run again: it already worked, and the new window or tab is the one in front. Go on in it. Only if the task needs more than one, write it once more.", c.raw));
-            }
-            if news > NEWS {
-                return self.over(
-                    "Stopped: Hansom kept opening new windows or tabs without using them. Say what to do differently.",
-                );
+            self.acted(c, list);
+            // Pressed again on the same page: a slow site may still be at the first one, and an order would go out twice.
+            let before = self.r.borrow_mut().pressed.take();
+            let on = c.el().and_then(|n| list?.get(n)).map(El::describe);
+            if let (Do::Press(_), Some((what, lines, turn)), Some(l)) = (&c.what, before, list)
+                && Some(what) == on
+                && l.lines("", None) == lines
+            {
+                let new = || app.list.borrow().as_ref().filter(|l| l.lines("", None) != lines).map(|_| ());
+                // Meant so when it is in the same reply, as for a month far ahead.
+                let meant = turn == self.m.borrow().looks;
+                if app.wait(if meant { 0.5 } else { 4.0 }, new).await.is_some() && !meant {
+                    self.r.borrow_mut().t.actions.pop();
+                    return self.deny(format!("{} was not pressed again: the first press only took a moment, and the screen has changed now. Look at it.", c.raw));
+                }
             }
         }
         match &c.what {
@@ -543,17 +527,6 @@ impl Harness {
                 if let Some(s) = SITES.iter().find(|s| leads_to(to, s) && !self.may_ask(s)) {
                     return self.deny(format!("The user has not switched on {}: search for it yourself.", s.1));
                 }
-                // It was the last step, and the page is there: a second tab with the same page helps nobody.
-                let same = self.r.borrow().last.as_ref().is_some_and(|(l, _)| l.raw == c.raw);
-                let there =
-                    list.and_then(|l| l.address()).is_some_and(|u| u.trim_end_matches('/') == to.trim_end_matches('/'));
-                if same && there {
-                    self.feedback(format!(
-                        "{} was not run again: that page is open and in front now. Go on in it.",
-                        c.raw
-                    ));
-                    return Did::Ok;
-                }
             }
             // It goes down where the pointer is: only a place that was checked will do.
             Do::Hold(k, _) if k == "mouse" && self.r.borrow().pointer.is_none() => {
@@ -641,7 +614,6 @@ impl Harness {
                 if press {
                     self.r.borrow_mut().asked.push(same);
                 }
-                self.r.borrow_mut().t.approved = true;
             }
         }
         let seq = app.newest().map_or(0, |n| n.seq);
@@ -693,7 +665,7 @@ impl Harness {
             return self.over(format!("The step “{}” did not work: {error}", cut(&c.raw, 80)));
         };
         self.r.borrow_mut().recoveries += 1;
-        self.feedback(format!("{} did not run ({error}): {hint}", c.raw));
+        self.feedback(format!("{} did not work ({error}): {hint}", c.raw));
         Did::No
     }
 
@@ -746,6 +718,10 @@ impl Harness {
         }
         let pressed =
             on.clone().filter(|e| matches!(c.what, Do::Press(_)) && ["button", "link"].contains(&e.kind().as_str()));
+        r.pressed = pressed
+            .as_ref()
+            .zip(r.t.list.as_ref())
+            .map(|(e, l)| (e.describe(), l.lines("", None), self.m.borrow().looks));
         // Where the keyboard is now.
         let keeps = matches!(c.what, Do::Move(..) | Do::Scroll(..))
             || matches!(c.what, Do::Type(None, _)) && !text.contains(['\t', '\n']);
@@ -823,10 +799,18 @@ impl Harness {
             app.wait(1.0, || app.list.borrow().clone().filter(|l| self.is_new(l) && l.table != list.table)).await?;
         let near: Vec<&El> = new.els.iter().filter(|e| e.name() == was.name() && e.near(was, 40)).collect();
         let [e] = near[..] else { return None };
-        if was.kind() != "popupbutton" && new.find("press", was.name()) != Ok(e.n) {
+        let what = if let Do::Type(_, text) = &c.what {
+            let two = list.els.iter().filter(|o| o.same(was)).count() != 1;
+            if two || e.name().is_empty() || new.els.iter().filter(|o| o.same(e)).count() != 1 {
+                return None;
+            }
+            Do::Type(Some(e.n), text.clone())
+        } else if was.kind() != "popupbutton" && new.find("press", was.name()) != Ok(e.n) {
             return None; // two buttons with this name: it could be the other one
-        }
-        Some((Cmd { raw: c.raw.clone(), what: Do::Press(e.n) }, app.newest()?, new))
+        } else {
+            Do::Press(e.n)
+        };
+        Some((Cmd { raw: c.raw.clone(), what }, app.newest()?, new))
     }
 
     /// A choice counts only once its menu has closed and the button shows it.
@@ -875,7 +859,7 @@ impl Harness {
             // Looked up once more.
             let again = match (bind().await, &on) {
                 (Some(found), _) => found.ok(),
-                (None, Some(l)) if matches!(cmd.what, Do::Press(_)) => self.moved(&cmd, l).await,
+                (None, Some(l)) if matches!(cmd.what, Do::Press(_) | Do::Type(Some(_), _)) => self.moved(&cmd, l).await,
                 _ => None,
             };
             if let Some((c, f, l)) = again {
@@ -1024,9 +1008,6 @@ impl Harness {
         if !m.feedback.is_empty() {
             out.push(format!("Feedback: {}", last(&m.feedback, 6, " | ")));
         }
-        if !m.round.is_empty() {
-            out.push(format!("Done {SAME} times or more from the same screen, with nothing gained: {}. Do these again only when something they depend on has changed. Try a way you have not tried: another control, another page, or a setting this one may depend on.", last(&m.round, 8, " | ")));
-        }
         out.extend(m.screens.again(list.and_then(|l| l.key(&state.app))));
         if !r.zooms.is_empty() {
             let shows: Vec<String> =
@@ -1144,7 +1125,7 @@ impl Harness {
             let r = &mut *self.r.borrow_mut();
             r.pages.drain(..r.kept.len()); // it went on; a reply that only waits gets them once more
         }
-        self.circle(key, list.as_ref().and_then(|l| l.address()), &did);
+        self.r.borrow_mut().t.key = key;
         self.m.borrow_mut().screens.visit(key, did);
         if !skipped.is_empty() {
             let shown: Vec<String> = skipped.iter().take(5).map(|s| quote(&cut(s, 80))).collect();
@@ -1280,60 +1261,51 @@ impl Harness {
 
     // ---- the run -----------------------------------------------------------
 
-    /// It goes round between screens: each step works, and nothing comes of it.
-    fn circle(&self, key: Option<u64>, at: Option<String>, did: &[String]) {
-        let m = &mut *self.m.borrow_mut();
-        // Scrolling and arrow keys go on through a long page.
-        let pages = |d: &String| {
-            d.starts_with("scroll") || ["down", "up", "left", "right", "tab"].iter().any(|k| d.ends_with(k))
-        };
-        if !did.is_empty() && !did.iter().all(pages) {
-            let n = m.rounds.entry((at.unwrap_or_default(), did.to_vec())).or_default();
-            *n += 1;
-            if *n == ROUNDS.0 {
-                m.feedback.push(format!("You have done this {n} times now: {}. If the task only needs what you have already seen or noted, write done with it now. Otherwise try another way: the same again will stop the task.", did.join("; ")));
-            } else if *n >= ROUNDS.1 {
-                self.r.borrow_mut().t.over = Some(STUCK.into());
-            }
-        }
-        let Some(key) = key.filter(|_| !did.is_empty()) else { return };
-        let n = m.circles.entry((key, did.to_vec())).or_default();
-        *n += 1;
-        let what = did.join("; ");
-        if *n == SAME && !m.round.contains(&what) {
-            m.round.push(what);
-        }
-    }
-
-    /// True when the last turn only tried to repeat itself again: the run is stuck.
+    /// The one guard against going round: it counts the same steps at the same address, whatever else moves on the
+    /// screen. It is told, and later stopped: true. Honest repeats, such as "Next month", get more room.
     fn stuck(&self, changes: u64) -> bool {
         let r = &mut *self.r.borrow_mut();
-        if r.t.actions.is_empty() {
-            r.refused_turns += u32::from(r.t.refused);
-            r.idle = if self.app.changes.get() > changes { 0 } else { r.idle + 1 }; // it only looks, or waits
-            r.stares = if r.t.waited { 0 } else { r.stares + 1 };
-            if r.t.noted && r.t.done.is_none() && !r.t.waited {
-                self.feedback("That was only a note, and nothing else happens after it. If the task is complete, write done with the whole answer now.");
+        let at = self.app.list.borrow().as_ref().and_then(|l| l.address());
+        let at = at.unwrap_or_else(|| self.app.state.borrow().app.clone());
+        let t = &r.t;
+        let (looks, still) = (t.actions.is_empty(), self.app.changes.get() == changes);
+        let fresh = !looks && t.key.is_some_and(|k| r.seen.insert(k));
+        // Scrolling and arrow keys go on through a long page.
+        let page = |d: &String| {
+            d.starts_with("scroll") || ["down", "up", "left", "right", "tab"].iter().any(|k| d.ends_with(k))
+        };
+        let nowhere = |what: &str| (NOWHERE.to_string(), what.to_string());
+        let (what, tell, stop) = if looks && t.waited {
+            (nowhere("wait"), LOOKS.1, LOOKS.1)
+        } else if looks {
+            (nowhere("look"), if t.noted { 1 } else { 3 }, LOOKS.0)
+        } else if fresh && t.actions.iter().all(page) {
+            ((at, "through the page".into()), 30, 30)
+        } else {
+            let what = (at, t.actions.join("; "));
+            if still || t.typed && !t.submits || t.actions.iter().all(|a| a.ends_with("cmd+t")) {
+                (what, 2, 4)
+            } else if t.actions.iter().all(|a| a.starts_with("open ")) {
+                (what, 2, 6)
+            } else if fresh && !t.actions.iter().all(|a| a.contains("radiobutton")) {
+                (what, 4, 20) // but going to and fro between tabs is none
+            } else {
+                (what, 3, 6)
             }
-            if r.stares == STARES.0 {
-                self.feedback(format!("You have only looked for {} turns. Looking again shows the same. Answer now with done from what you see, and name what you could not read, or do something else.", r.stares));
-            }
-            return r.refused_turns >= 3 || r.idle >= 15 || r.stares >= STARES.1;
+        };
+        // Only looking counts in a row.
+        r.times.retain(|k, _| k.0 != NOWHERE || *k == what);
+        r.before.clone_from(&r.t.actions);
+        let n = r.times.entry(what.clone()).or_default();
+        *n += 1;
+        if *n == tell || looks && r.t.noted {
+            self.m.borrow_mut().feedback.push(if looks {
+                "You only looked. Looking again shows the same. If you have what the task asks for, write done with the whole answer now, and name what you could not read. Else do something else.".into()
+            } else {
+                format!("You have done this {n} times here: {}. If the task needs only what you have seen or noted, write done with the whole answer now. Else check what it changed, and try another way: a field may hold the text twice.", what.1)
+            });
         }
-        (r.refused_turns, r.idle, r.stares) = (0, 0, 0);
-        let moved = self.app.changes.get() > changes;
-        let (done, same) = (r.t.done.is_some(), r.t.actions == r.before);
-        let once = r.t.typed && !r.t.submits || r.t.approved;
-        r.repeats = if same && (!moved || r.before_done && done || once) { r.repeats + 1 } else { 0 };
-        if r.t.blocked > 0 && r.t.blocked == r.t.actions.len() {
-            return true;
-        }
-        if r.repeats == 1 {
-            self.feedback(format!("You wrote exactly the same actions as last turn: {}. They did not finish the task. Do something different, or say what is blocking you. The same actions again will be skipped.", r.t.actions.join("; ")));
-        }
-        r.before = std::mem::take(&mut r.t.actions);
-        r.before_done = done;
-        false
+        *n >= stop
     }
 
     /// Run the task to its end. Dropping this stops it.
@@ -1356,7 +1328,19 @@ impl Harness {
             Err("Stopped after 15 minutes without finishing. Ask again, or ask for a smaller part.".into())
         }) {
             Ok(text) => (true, proven(&text, &self.m.borrow().quotes)),
-            Err(text) => (false, text),
+            Err(text) => {
+                let notes = &self.m.borrow().notes;
+                let found = notes[notes.len().saturating_sub(8)..].join("\n");
+                let gave_up = text == STUCK || text.starts_with("Stopped after");
+                (
+                    false,
+                    if gave_up && !found.is_empty() {
+                        format!("{text}\n\n**Found so far**\n{}", cut(&found, 2000))
+                    } else {
+                        text
+                    },
+                )
+            }
         };
         self.app.log("end", json!({"ok": ok, "text": text, "turns": self.m.borrow().looks}));
         self.m.borrow_mut().answer = Some((ok, text));
@@ -1388,7 +1372,7 @@ impl Harness {
         if app.wait(5.0, || app.newest()).await.is_none() {
             return Err("Hansom could not see the app. Click the app you want, then ask again. If this keeps happening, check Screen Recording in System Settings.".into());
         }
-        let mut retried = false;
+        let mut retried = 0;
         let mut turn = self.m.borrow().looks;
         while turn < TURNS {
             turn += 1;
@@ -1396,18 +1380,18 @@ impl Harness {
             let changes = app.changes.get();
             let (feedback, pages) = (self.m.borrow().feedback.clone(), self.r.borrow().pages.clone());
             if let Err(e) = self.turn(turn).await {
-                // A model blip before any line ran: the same turn once more.
-                if retried || self.r.borrow().t.lines > 0 || !passes(&e) {
+                // A model blip before any line ran: the same turn again, each time a little later.
+                if retried >= 3 || self.r.borrow().t.lines > 0 || !passes(&e) {
                     return Err(e);
                 }
-                retried = true;
-                sleep(Duration::from_secs(1)).await;
+                sleep(Duration::from_secs([1, 3, 8][retried])).await;
+                retried += 1;
                 self.m.borrow_mut().feedback = feedback;
                 self.r.borrow_mut().pages = pages;
                 turn -= 1;
                 continue;
             }
-            retried = false;
+            retried = 0;
             if let Some(why) = self.r.borrow().t.over.clone() {
                 return Err(why);
             }
@@ -1440,7 +1424,7 @@ impl Harness {
                 self.r.borrow_mut().untold = true;
                 "You wrote done without the answer. The user sees only what stands in done, not your notes: write done with all that the task asked to be told, from your notes.".to_string()
             } else if retyped {
-                "You wrote done after typing exactly the same text as last turn. Typing it again is not progress: a field that keeps its text may now hold it twice. Check the field and fix it, or say what is blocking you. Do not type the same text again.".to_string()
+                "You wrote done after typing exactly the same text as last turn: a field that keeps its text may now hold it twice. Check the field and fix it, or say what is blocking you.".to_string()
             } else if nothing {
                 "You wrote done, but your last action changed nothing on screen, so it may not have worked, or not yet. Look first. If the task is complete, reply with done alone; otherwise try another way, but do not send the same thing twice.".into()
             } else {
@@ -1551,7 +1535,12 @@ impl Reader<'_> {
                 return b.feedback(format!("{} and what follows it was not run: after read only open and read more pages, then decide from their texts.", c.raw));
             }
             // Each line waits for its own control, and the next list may be enough.
-            Do::Wait(_) if self.list.is_some() && !b.r.borrow().t.small && !SITES.iter().any(|s| b.may_ask(s)) => {
+            Do::Wait(_)
+                if self.n > 0
+                    && self.list.is_some()
+                    && !b.r.borrow().t.small
+                    && !SITES.iter().any(|s| b.may_ask(s)) =>
+            {
                 return;
             }
             Do::Inspect(..) if self.list_only && self.n > 0 => return,
