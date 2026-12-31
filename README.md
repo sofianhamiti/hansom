@@ -1,6 +1,6 @@
 <p><img src="assets/title.svg" width="100%" alt="Sit back. Hansom drives your Mac. Ask Hansom yourself, or let your agents ask. It uses your mouse and keyboard in the apps you choose. Move the mouse to take over."></p>
 
-<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.25 · Apple silicon, macOS 14 or later</sub></div>
+<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.26 · Apple silicon, macOS 14 or later</sub></div>
 
 <p><img src="assets/hero.svg" width="100%" alt="A drawn example: Hansom fills in a café's booking page, asks before it presses Book now, then puts the booking in the calendar."></p>
 

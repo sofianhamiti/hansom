@@ -55,12 +55,14 @@ struct Element: Equatable {
 struct Snapshot: Equatable {
     var role: String, names: [String], frame: CGRect, enabled: Bool
 
-    func still(_ now: Snapshot) -> Bool {
+    /// `alone`: nothing else on the list has its role and name, so it may have moved, as when a page still loads.
+    /// Not for a step the user said yes to. Else it stays where it was: a list that scrolls uses the "Delete" of one row again for another.
+    func still(_ now: Snapshot, alone: Bool = false) -> Bool {
         let (a, b) = (frame, now.frame)
-        // The day and the year move along the line when the month before them is filled in, further when the page is zoomed in.
+        // The parts of a date move along the line as they are filled in.
         let along = role == "AXIncrementor" ? 150.0 : 1, far = role == "AXIncrementor" ? 12.0 : 1
-        return role == now.role && names == now.names && [a.minX - b.minX, a.width - b.width].allSatisfy { abs($0) <= along }
-            && [a.minY - b.minY, a.height - b.height].allSatisfy { abs($0) <= far }
+        return role == now.role && names == now.names
+            && (alone || [a.minX - b.minX, a.width - b.width].allSatisfy { abs($0) <= along } && [a.minY - b.minY, a.height - b.height].allSatisfy { abs($0) <= far })
     }
 }
 
@@ -78,7 +80,7 @@ extension CGRect {
 }
 
 struct Entry {
-    var element: Element, node: AXNode, seen: Snapshot
+    var element: Element, node: AXNode, seen: Snapshot, alone = false
     /// The scroll areas around it: the last row of a list can lie under a bar, which would get the click.
     var clips: [AXNode] = []
 
@@ -135,7 +137,11 @@ struct Reading {
                 < (group($1.element), $1.element.element.y / 8, $1.element.element.x, $1.offset)
         }
         var out = sorted.prefix(limit).map(\.element)
-        for i in out.indices { out[i].element.n = i + 1 }
+        let names = Dictionary(grouping: all, by: { [$0.seen.role] + $0.seen.names })
+        for i in out.indices {
+            out[i].element.n = i + 1
+            out[i].alone = out[i].element.page && out[i].seen.names.contains { !$0.isEmpty } && names[[out[i].seen.role] + out[i].seen.names]?.count == 1 && all.count < limit * 3
+        }
         return out
     }
 
@@ -234,6 +240,11 @@ struct Reading {
             stack += Self.visibleChildren(n, role).reversed().map {
                 Step(node: $0, ancestor: ancestor, dialog: dialog, window: role == "AXWindow" ? own : s.window, within: within, layer: layer, inFront: s.inFront, inPage: inPage, clips: clips, clip: clip)
             }
+        }
+        // In another language the address field has another name: it is the field outside the page that holds an address.
+        if NSRunningApplication(processIdentifier: pid)?.bundleURL.map(Opener.isBrowser) == true, !found.contains(where: { Self.isAddress("\($0.element.title) \($0.element.label)") }),
+           let i = found.firstIndex(where: { !$0.element.page && $0.element.layer.isEmpty && ["AXTextField", "AXComboBox"].contains($0.element.role) && $0.element.value.range(of: #"^\S+[.:]\S+$"#, options: .regularExpression) != nil }) {
+            (found[i].element.title, found[i].element.value) = ("Address and search bar", String((found[i].node.value ?? "").prefix(2000)))
         }
         entries = Self.ordered(found)
         truncated = found.count > entries.count || !stack.isEmpty

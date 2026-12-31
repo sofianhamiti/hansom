@@ -96,6 +96,11 @@ enum Opener {
         return try start(app, files, inFront: inFront)
     }
 
+    /// A question of macOS itself is on screen, such as whether Hansom may use a folder. Only the user answers it.
+    static var macOSAsks: Bool {
+        Eyes.list().contains { $0[kCGWindowOwnerName as String] as? String == "UserNotificationCenter" && ($0[kCGWindowLayer as String] as? Int ?? 0) > 0 }
+    }
+
     private static func start(_ app: URL, _ items: [URL], inFront: Bool) throws -> pid_t? {
         let ws = NSWorkspace.shared, how = NSWorkspace.OpenConfiguration(), done = DispatchSemaphore(value: 0)
         how.activates = inFront
@@ -107,7 +112,13 @@ enum Opener {
         if items.isEmpty { ws.openApplication(at: app, configuration: how, completionHandler: finish) } else {
             ws.open(items, withApplicationAt: app, configuration: how, completionHandler: finish)
         }
-        if done.wait(timeout: .now() + 5) == .timedOut { throw Refused("open_timeout: it did not open in time") }
+        // The first time in Downloads, Desktop or Documents macOS asks the user, who may take a while.
+        var end = now() + 5
+        let latest = end + 60
+        while done.wait(timeout: .now() + 0.2) == .timedOut {
+            if macOSAsks { end = min(now() + 5, latest) }
+            if now() > end { throw Refused("open_timeout: it did not open in time") }
+        }
         guard let opened else { throw Refused("open_failed: macOS could not open it") }
         return opened.processIdentifier
     }

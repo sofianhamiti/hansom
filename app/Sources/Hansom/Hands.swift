@@ -90,7 +90,7 @@ final class Hands {
             throw Refused("selection_changed: something else is selected now than when the user was asked")
         }
         if let entry = job.entry {
-            guard let seen = Snapshot(entry.node), entry.seen.still(seen) else { throw Refused("stale_target: it changed or is gone") }
+            guard let seen = Snapshot(entry.node), entry.seen.still(seen, alone: entry.alone && !job.confirmed) else { throw Refused("stale_target: it changed or is gone") }
             if job.action != "focus", !seen.enabled { throw Refused("element_disabled: it is greyed out") }
             let at = entry.shown(seen.frame)
             job.points = at.isEmpty ? [] : [CGPoint(x: at.midX, y: at.midY)]

@@ -523,7 +523,9 @@ pub fn words(s: &str) -> String {
     let digit = |i: usize| c.get(i).is_some_and(char::is_ascii_digit);
     let kept = (0..c.len()).filter(|&i| !(c[i] == ',' && i > 0 && digit(i - 1) && digit(i + 1)));
     let spaced: String = kept.map(|i| if c[i].is_alphanumeric() { c[i] } else { ' ' }).collect();
-    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+    let words = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Of a name that is only a sign, such as ">" or "+", the sign is the name.
+    if words.is_empty() { s.trim().into() } else { words }
 }
 
 /// `want` is in `label` as whole words ("2" in "2 Bed", not in "12"), also with an s at the end.
