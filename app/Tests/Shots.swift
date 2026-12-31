@@ -50,15 +50,17 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         let phases: [(String, Worker.Phase)] = [
             ("1-empty", .idle), ("2-working", .working), ("3-paused", .paused(goesOn: nil)), ("4-going-on", .paused(goesOn: 2)), ("4b-opened", .paused(goesOn: nil)), ("4c-typed", .paused(goesOn: nil)),
             ("5-question", .asking("Delete what is selected?\ncherry.txt")), ("6-answer", .answer(answer)),
-            ("7-long-answer", .answer(research)), ("6c-answer-wrong", .answer(answer)),
-            ("8-problem", .problem("Hansom is not allowed to do this yet. Finish the setup in Settings, then ask again.", fix: .allow("Accessibility"))), ("9-stopped", .stopped),
+            ("7-long-answer", .answer(research)), ("6d-folded", .answer(answer)), ("6e-side-folded", .answer(answer)), ("2b-side", .working), ("3b-side", .paused(goesOn: nil)), ("6c-answer-wrong", .answer(answer)),
+            ("8-problem", .problem("Hansom is not allowed to do this yet. Finish the setup in Settings, then ask again.", fix: .allow("Accessibility"))), ("9-stopped", .stopped), ("1h-recent", .idle), ("1i-list", .idle), ("1j-list-delete", .idle),
             ("5b-long-question", .asking("Send this message to Ann?\n" + research)), ("5c-question-typed", .asking("Delete what is selected?\ncherry.txt")),
-            ("1c-typed", .idle), ("1d-long-text", .idle), ("1e-12-lines", .idle), ("1f-no-microphone", .idle), ("6b-answer-typed", .answer(answer)),
+            ("1c-typed", .idle), ("1g-update", .idle), ("1d-long-text", .idle), ("1e-12-lines", .idle), ("1f-no-microphone", .idle), ("6b-answer-typed", .answer(answer)),
             ("v1-listening", .idle), ("v2-heard", .idle), ("v3-heard-more", .paused(goesOn: nil)), ("v4-with-draft", .idle), ("v5-12-lines", .idle), ("v6-one-line", .idle), ("v7-let-go", .idle), ("v8-one-line-typed", .idle),
             ("y1-follow-up-failed", .problem("Cannot reach Amazon Bedrock. Check your internet connection.", fix: .page(.model))), ("y2-follow-up-stopped", .stopped),
         ]
         let long = String(repeating: "Find a two-bedroom flat with a balcony and a quiet street, near a park. ", count: 5)
-        for (name, phase) in phases {
+        let sides = ["1-empty", "1c-typed", "1f-no-microphone", "1h-recent", "1i-list", "1j-list-delete", "v2-heard", "4b-opened", "5-question", "6-answer", "6c-answer-wrong", "7-long-answer", "8-problem", "9-stopped"]
+        for (name, phase) in phases.flatMap({ p in sides.contains(p.0) ? [p, ("z" + p.0, p.1)] : [p] }) {
+            let side = name.hasPrefix("z"), name = side ? String(name.dropFirst()) : name
             if name.hasPrefix("y1") {  // the answer before it
                 worker.phase = .working
                 worker.harness.got(["type": "end", "ok": true, "text": answer, "used": used])
@@ -71,6 +73,14 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
                 bar.model.asksWhy = name.hasSuffix("wrong")
             }
             worker.phase = phase
+            bar.model.folded = name.hasSuffix("folded")
+            bar.model.side = side || name.contains("side")
+            bar.model.recent = name.hasSuffix("recent") || name.contains("list")
+            bar.model.earlier = !name.contains("list") ? [] : [(0, "Weather in Tulum?"), (60, "Find a two-bedroom flat with a balcony and a quiet street, near a park"), (90_000, "Move the invoices of December to their folder"), (400_000, "Who won?"), (500_000, "Compare three standing desks under 500 dollars")].map {
+                Session(tasks: [{ var t = Usage.Task(at: Date() - $0.0, settings: worker.setup.settings); t.text = $0.1; return t }($0)])
+            }
+            (bar.model.over, bar.model.sure) = (bar.model.earlier.dropFirst().first?.id, name.hasSuffix("delete") ? bar.model.earlier[1].id : nil)
+            bar.model.update = name.hasSuffix("update")
             bar.model.opened = name.hasPrefix("v") || name.hasPrefix("4b") || name.hasSuffix("typed")
             bar.model.text = name.hasSuffix("typed") || name.hasSuffix("draft") || name.hasPrefix("y") ? "Only flats with a balcony" : name.hasSuffix("long-text") ? long : name.contains("12-lines") ? (1...12).map { "Line \($0)" }.joined(separator: "\n") : ""
             voice.problem = name.hasSuffix("microphone") ? "Hansom has no access to the microphone." : nil
@@ -80,7 +90,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
             voice.heard = !voice.listening || name == "v1-listening" ? "" : name == "v4-with-draft" ? "and a garden" : name == "v6-one-line" || name == "v7-let-go" ? "Only flats with a balcony" : "Find a 2-bedroom apartment to rent in San Francisco, under $5,000 a month"
             voice.level.now = name == "v7-let-go" ? 0 : 0.7
             let view = BarView(worker: worker, voice: voice, model: bar.model, bar: bar).background(Color(nsColor: .windowBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: Bar.corner))
-            try draw(view, "\(folder)/\(name)")
+            try draw(view, "\(folder)/\(side ? "z" : "")\(name)")
         }
     }
 
@@ -160,6 +170,11 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
             setup.model = model
             try shot(name)
         }
+        for (name, step) in [("0-drag", GuideNow.Step.drag), ("0b-again", .again), ("0c-added", .added), ("0d-off", .off)] {
+            let now = GuideNow()
+            now.step = step
+            try draw(GuideView(now: now).frame(width: 480, height: 77), "\(folder)/w\(name)")
+        }
         try shot("1-control")
         setup.control = true
         try shot("2-screen")
@@ -186,7 +201,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         try account("3m-gemini", .gemini)
         try account("3n-local", .local, .problem("Ollama is not running. Open it, then try again."))
         settings.chatGPT = true
-        try account("3j-chatgpt", .openai, .problem("Codex is not signed in with ChatGPT. Sign in, then try again."))
+        try account("3j-chatgpt", .openai, .problem("Not signed in to ChatGPT. Sign in, then try again."))
         settings.chatGPT = false
         try account("3k-openai", .openai)
         try account("3h-connected", .bedrock, .ok)

@@ -132,7 +132,8 @@ async fn serve(runs: Option<PathBuf>) {
                 if kind == "task" {
                     app.asked_for(v["text"].as_str().unwrap_or("").trim(), v["more"] == true);
                     if v["new"] == true {
-                        *harness.m.borrow_mut() = Memory::default();
+                        *harness.m.borrow_mut() =
+                            Memory::after(serde_json::from_value(v["before"].clone()).unwrap_or_default());
                     }
                     harness.m.borrow_mut().tell(v["text"].as_str().unwrap_or("").trim(), v["instead"] == true);
                     app.open_log(runs.as_deref().filter(|_| v["log"] != false), v["new"] == true);
@@ -144,6 +145,7 @@ async fn serve(runs: Option<PathBuf>) {
                 }
                 harness.m.borrow_mut().today = v["today"].as_str().unwrap_or("").into();
                 harness.m.borrow_mut().browsers = v["browsers"].as_str().unwrap_or("").into();
+                harness.m.borrow_mut().apps = v["apps"].as_str().unwrap_or("").into();
                 harness.m.borrow_mut().off = v["off"].as_str().unwrap_or("").into();
                 app.model.replace((settings.provider(), settings.model.clone()));
                 app.log(kind, json!({"text": v["text"]}));

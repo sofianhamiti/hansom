@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 
 /// What Hansom needs before it can work: the permissions of macOS, and a model
 /// that answers. Nothing here asks macOS for anything until the user presses a button.
@@ -12,6 +13,8 @@ final class Setup: ObservableObject {
     @Published var model = Model.unknown
     /// The mouse and keyboard could not be watched without Input Monitoring.
     @Published var needsInput = false
+    /// The one that the user is at now.
+    @Published var asks: String?
     /// The pages of macOS's settings that were opened from here.
     @Published var opened: Set<String> = []
 
@@ -73,8 +76,24 @@ final class Setup: ObservableObject {
     /// Only the page in the settings of macOS, where the user puts Hansom in the list. Asking macOS for it brings one more window, with a Deny in it.
     func allow(_ page: String) {
         opened.insert(page)
-        Self.open(page)
+        asks = page
+        if clearing { return }
+        if cleared { return Self.open(page) }
+        (cleared, clearing) = (true, true)
+        // An entry of an older Hansom looks on there and does nothing. It is taken out, and System Settings shows that only when it opens anew.
+        let missing = [("Accessibility", control), ("ScreenCapture", screen || screenGiven), ("ListenEvent", input)].filter { !$0.1 }.map(\.0), id = Bundle.main.bundleIdentifier ?? ""
+        let old = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first
+        old?.terminate()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if !id.isEmpty { for one in missing { (try? Process.run(URL(fileURLWithPath: "/usr/bin/tccutil"), arguments: ["reset", one, id]))?.waitUntilExit() } }
+            for _ in 0..<30 where old?.isTerminated == false { usleep(100_000) }
+            DispatchQueue.main.async {
+                self.clearing = false
+                Self.open(page)
+            }
+        }
     }
+    private var cleared = false, clearing = false
 
     /// Screen Recording is allowed, but macOS says so only to a new start: the titles of other apps' windows tell it now.
     @Published var screenGiven = false
@@ -107,7 +126,6 @@ final class Setup: ObservableObject {
 
     /// The AWS CLI or Codex, while the user signs in with it in the browser. It keeps the sign-in where its other tools find it.
     @Published var loggingIn: Process?
-    static let getCodex = URL(string: "https://developers.openai.com/codex/cli")!
 
     func signInToAWS() {
         let own = settings.aws == .browser, name = own ? Settings.ownProfile : settings.profile
@@ -118,8 +136,53 @@ final class Setup: ObservableObject {
     }
 
     func signInToChatGPT() {
-        guard let tool = Settings.codex else { return model = .problem("Hansom did not find Codex. Install it, then sign in again.") }
-        login("Codex", tool, ["login"])
+        if let tool = Settings.codex { return login("Codex", tool, ["login"]) }
+        (model, fetched) = (.unknown, 0)
+        fetching = Task { @MainActor in
+            let problem = await fetchCodex()
+            guard !Task.isCancelled else { return }
+            (fetching, fetched) = (nil, nil)
+            if let problem { model = .problem(problem) } else if let tool = Settings.codex { login("Codex", tool, ["login"]) }
+        }
+    }
+
+    /// How much of OpenAI's sign-in program is here, on a Mac without it.
+    @Published var fetched: Double?
+    private var fetching: Task<Void, Never>?
+    var busy: Bool { loggingIn != nil || fetched != nil }
+
+    /// This one was tried with Hansom, and only this one is run.
+    private static let codexFile = URL(string: "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-aarch64-apple-darwin.tar.gz")!
+    private static let codexSum = "831d567bcae971710c6f8ea876dc25c386d25b1f4c9149fad421e506ab5ade8a"
+
+    /// What went wrong, or nil.
+    @MainActor func fetchCodex() async -> String? {
+        let fm = FileManager.default, folder = Settings.codexFolder, new = folder.appendingPathExtension(UUID().uuidString)
+        do {
+            let (bytes, answer) = try await URLSession.shared.download(from: Self.codexFile, delegate: Progress { [weak self] done in DispatchQueue.main.async { if self?.fetched != nil { self?.fetched = done } } })
+            defer { try? fm.removeItem(at: bytes) }
+            guard (answer as? HTTPURLResponse)?.statusCode == 200 else { return "The download did not finish. Check your internet connection." }
+            return try await Task.detached {
+                let sum = SHA256.hash(data: try Data(contentsOf: bytes, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+                guard sum == Self.codexSum else { return "The download was not what OpenAI published, so Hansom deleted it. Try again." }
+                defer { try? fm.removeItem(at: new) }
+                try fm.createDirectory(at: new, withIntermediateDirectories: true)
+                let tar = try Process.run(URL(fileURLWithPath: "/usr/bin/tar"), arguments: ["-xzf", bytes.path, "-C", new.path])
+                tar.waitUntilExit()
+                guard tar.terminationStatus == 0 else { return "Hansom could not unpack the download. Is the disk full?" }
+                try fm.moveItem(at: new.appendingPathComponent("codex-aarch64-apple-darwin"), to: new.appendingPathComponent("codex"))
+                try? fm.removeItem(at: folder)
+                try fm.moveItem(at: new, to: folder)
+                return nil
+            }.value
+        } catch { return "The download did not finish. Check your internet connection." }
+    }
+
+    private final class Progress: NSObject, URLSessionTaskDelegate {
+        let say: (Double) -> Void
+        private var watch: NSKeyValueObservation?
+        init(_ say: @escaping (Double) -> Void) { self.say = say }
+        func urlSession(_ s: URLSession, didCreateTask t: URLSessionTask) { watch = t.progress.observe(\.fractionCompleted) { [say] p, _ in say(p.fractionCompleted) } }
     }
 
     /// Of ChatGPT, as far as is known. A plan at its limit is still signed in.
@@ -200,6 +263,8 @@ final class Setup: ObservableObject {
     static var awsDate: Date? { awsTool.flatMap { try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: $0).resolvingSymlinksInPath().path)[.modificationDate] as? Date } }
 
     func cancelLogin() {
+        fetching?.cancel()
+        (fetching, fetched) = (nil, nil)
         let p = loggingIn
         loggingIn = nil
         p?.terminate()

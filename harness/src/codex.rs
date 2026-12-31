@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use crate::model::{Ask, Event, Listed, SILENCE, Settings, Tokens};
 
 const GONE: &str = "Codex stopped working. Try again.";
-const SIGN_IN: &str = "Codex is not signed in with ChatGPT. Sign in, then try again.";
+const SIGN_IN: &str = "Not signed in to ChatGPT. Sign in, then try again.";
 const OLD: &str = "This version of Codex does not work with Hansom. Update it, then try again.";
 /// None: Codex is gone.
 type Waiting = Arc<Mutex<Option<HashMap<String, mpsc::UnboundedSender<Value>>>>>;

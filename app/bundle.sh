@@ -21,10 +21,18 @@ cp "$HARNESS" "$APP/Contents/Resources/hansom-harness"
 cp Resources/Hansom-Info.plist "$APP/Contents/Info.plist"
 cp Resources/Hansom.icns "$APP/Contents/Resources/"
 cp Resources/prices.json "$APP/Contents/Resources/"
+# Without what only an app in a sandbox needs, and without the half for Intel.
+mkdir -p "$APP/Contents/Frameworks"
+ditto --arch arm64 "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+rm -rf "$SPARKLE/Versions/B/XPCServices" "$SPARKLE/XPCServices" "$SPARKLE/Versions/B/Headers" "$SPARKLE/Headers" "$SPARKLE/Versions/B/PrivateHeaders" "$SPARKLE/PrivateHeaders" "$SPARKLE/Versions/B/Modules" "$SPARKLE/Modules"
+for one in FluidAudio artifacts/app/Sparkle; do cp ".build/$one/LICENSE" "$APP/Contents/Resources/${one##*/} license.txt"; done
+# A build of one's own is not replaced by ours: it has another signature, and macOS would ask for everything again.
+[ -n "${HANSOM_IDENTITY:-}" ] || for key in SUFeedURL SUPublicEDKey; do /usr/libexec/PlistBuddy -c "Delete :$key" "$APP/Contents/Info.plist"; done
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [ "${HANSOM_SIGNING:-local}" = adhoc ]; then
-  sign() { codesign --force --options runtime --timestamp=none --sign - "$@"; }
+  sign() { codesign --force --timestamp=none --sign - "$@"; }
 else
   KC="$HOME/Library/Keychains/hansom-signing.keychain-db"
   keychains() { security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'; }
@@ -38,12 +46,15 @@ else
   # Read before local-identity.sh, which adds its keychain when it makes it.
   OLD="$(keychains)"
   trap 'printf "%s\n" "$OLD" | set_keychains' EXIT
-  ID="$(./local-identity.sh)" STAMP=--timestamp=none
+  ID="$(./local-identity.sh)" STAMP=--timestamp=none  # not hardened: that wants a team, or Sparkle does not load
   # A release: HANSOM_IDENTITY names the Developer ID certificate in that keychain. Apple wants a time stamp.
-  [ -z "${HANSOM_IDENTITY:-}" ] || { ID="$HANSOM_IDENTITY"; STAMP=--timestamp; }
+  [ -z "${HANSOM_IDENTITY:-}" ] || { ID="$HANSOM_IDENTITY"; STAMP="--timestamp --options runtime"; }
   printf '%s\n%s\n' "$OLD" "$KC" | set_keychains
-  sign() { codesign --force --options runtime $STAMP --keychain "$KC" --sign "$ID" "$@"; }
+  # Now and then macOS does not find Apple's certificates at once.
+  sign() { for wait in 2 5 10 20; do codesign --force $STAMP --keychain "$KC" --sign "$ID" "$@" && return; sleep $wait; done; return 1; }
 fi
+for part in Autoupdate Updater.app; do sign "$SPARKLE/Versions/B/$part"; done
+sign "$SPARKLE"
 sign --identifier local.hansom.harness "$APP/Contents/Resources/hansom-harness"
 sign --entitlements Resources/Hansom.entitlements "$APP"
 codesign --verify --strict --deep "$APP"

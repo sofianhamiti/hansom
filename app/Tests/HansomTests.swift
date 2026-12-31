@@ -148,6 +148,7 @@ private func entry(_ role: String, _ title: String, x: Int = 0, y: Int, layer: S
     #expect(Access(store).allows(calculator) && !Access(store).allows(passwords))
     settings.access.every = true
     #expect(!Access(store).allows(calculator))
+    #expect(Access(store).names.contains("\"Finder\"") && !Access(store).names.contains("Calculator") && !Access(store).names.contains("Passwords"))
     let apps = Access.apps()
     #expect(["Finder", "Safari", "Calculator"].allSatisfy { name in apps.contains { $0.name == name } } && Set(apps.map(\.id)).count == apps.count)
     #expect(apps.first { $0.name == "Safari" }?.note != nil && apps.first { $0.name == "Terminal" }?.note != nil && apps.first { $0.name == "Calculator" }?.note == nil)

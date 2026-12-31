@@ -49,9 +49,7 @@ enum Opener {
         guard access.allows(app) else {
             let name = app.deletingPathExtension().lastPathComponent
             if Access.never(app) { throw Refused("off_target_app: Hansom does not work in this app") }
-            // It guesses "Safari" for "my tabs" when the browser in use is another one.
-            let on = access.every ? "" : "; turned on: " + Access.apps().filter(access.allows).map(\.name).joined(separator: ", ")
-            throw Refused("app_off: the user has turned off \(name)\(on)", app: app)
+            throw Refused("app_off: the user has turned off \(name)", app: app)
         }
     }
 

@@ -4,7 +4,7 @@ What Hansom can use, when it asks you, what leaves your Mac and what stays on it
 
 ## Which apps it can use
 
-Every app except Finder is off until you turn it on, and Hansom can't see or use one that is off. Password managers are always off.
+Every app except Finder is off until you turn it on, and Hansom can't see or use one that is off. The password managers it knows, such as 1Password, Bitwarden, Enpass and Apple's Passwords, are always off.
 
 A browser that is on includes every site you're signed in to.
 
@@ -28,6 +28,7 @@ This goes to the AI provider you chose:
 
 - your request
 - the text of that app, with a picture of it when Hansom needs one
+- the names of the apps you turned on (up to 200), also when they are closed, so that it knows which one you mean
 - the names of your open browsers
 - the name of the app you are in, if it is turned off
 - in a follow-up in the same conversation, it can send your earlier requests, the answers, notes and last steps again, file names included
@@ -45,7 +46,11 @@ Also good to know:
 
 Hansom keeps it in the Mac's Keychain and sends it only to the provider you chose.
 
-It protects that connection with [post-quantum encryption](https://docs.rs/rustls/latest/rustls/manual/_05_defaults/index.html) where the provider supports it, as Bedrock, Gemini and OpenRouter do. With a ChatGPT plan, OpenAI's Codex makes the connection.
+It protects that connection with [post-quantum encryption](https://docs.rs/rustls/latest/rustls/manual/_05_defaults/index.html) where the provider supports it, as Bedrock, Gemini and OpenRouter do. With a ChatGPT plan, OpenAI's Codex makes the connection. If it isn't on your Mac yet, Hansom downloads it from OpenAI when you sign in.
+
+## New versions
+
+Once a day Hansom asks GitHub whether there is a new version. It sends nothing about you or your tasks; as with any website, GitHub sees your IP address. A new version installs only when you press **Update**, and only if it is signed by us. You can turn the daily check off in **General**.
 
 ## Your voice
 

@@ -36,12 +36,18 @@ struct Access: Equatable {
         let ids = ["com.1password.", "com.agilebits.", "com.bitwarden.", "org.keepassxc.", "com.dashlane.", "com.lastpass.", "me.proton.pass", "ch.protonmail.pass",
                    "com.apple.keychainaccess", "com.apple.passwords", "com.apple.securityagent", "com.apple.usernotificationcenter", "com.apple.coreservices.uiagent",
                    "com.apple.accessibility.universalaccessauthwarn", "com.apple.loginwindow", "com.apple.notificationcenterui", "local.hansom."]
-        let names = ["1password", "bitwarden", "keepass", "dashlane", "lastpass", "protonpass", "keychainaccess", "passwords"]
+        let names = ["1password", "bitwarden", "keepass", "dashlane", "lastpass", "protonpass", "keychainaccess", "passwords", "enpass", "nordpass", "roboform", "keeper", "strongbox"]
         return ids.contains { id.lowercased().hasPrefix($0) } || names.contains { name.hasPrefix($0) } || noBrowser && Opener.isBrowser(app)
     }
 
     /// Our own tests leave the user's browser alone.
     private static let noBrowser = ProcessInfo.processInfo.environment["HANSOM_NO_BROWSER"] == "1"
+
+    /// What the model is told: it knows best which one the user means, also when it was misheard.
+    var names: String {
+        let all = Self.apps().filter(allows).map { "\"" + $0.name.replacingOccurrences(of: "[\\p{C}\"\\s]+", with: " ", options: .regularExpression).prefix(40) + "\"" }
+        return all.prefix(200).joined(separator: ", ") + (all.count > 200 ? ", and others" : "")
+    }
 
     // MARK: the apps of this Mac
 
