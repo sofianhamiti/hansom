@@ -1,0 +1,46 @@
+name: CodeQL
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"  # new queries also find something in old code
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.minutes }}
+    permissions:
+      contents: read
+      security-events: write  # to hand in the results
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { language: actions, build: none, os: ubuntu-latest, minutes: 15 }
+          - { language: rust, build: none, os: ubuntu-latest, minutes: 30 }
+          - { language: swift, build: manual, os: macos-26, minutes: 120 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build }}
+      # It sees only the Swift that is compiled here: the whole install, from nothing, with the speech library.
+      - if: matrix.language == 'swift'
+        run: ./install.sh --no-open --to "$RUNNER_TEMP"
+        env:
+          HANSOM_SIGNING: adhoc
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

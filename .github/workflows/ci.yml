@@ -44,3 +44,16 @@ jobs:
           HANSOM_SIGNING: adhoc
       - run: swift test
         working-directory: app
+      # These need the real harness, and are skipped without it. Apart from the others, as one of those sets its own.
+      - name: Tests with the installed harness
+        shell: bash
+        run: |
+          test -x "$HANSOM_HARNESS"
+          tests=(anAssistantReceivesManualPasteStatusAndExactCellData anAssistantWaitsWhileTheUserCorrectsItsTask aSpokenYesAnswersNoQuestion)
+          swift test --skip-build --filter "$(IFS='|'; echo "${tests[*]}")" 2>&1 | tee "$RUNNER_TEMP/harness-tests.log"
+          for name in "${tests[@]}"; do
+            grep -qF "Test $name() passed" "$RUNNER_TEMP/harness-tests.log" || { echo "::error::$name did not run"; exit 1; }
+          done
+        working-directory: app
+        env:
+          HANSOM_HARNESS: ${{ runner.temp }}/Hansom.app/Contents/Resources/hansom-harness
