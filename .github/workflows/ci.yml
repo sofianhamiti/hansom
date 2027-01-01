@@ -14,7 +14,7 @@ concurrency:
 jobs:
   harness:
     name: Harness (Rust)
-    runs-on: macos-26
+    runs-on: ubuntu-latest  # nothing in it is only for a Mac, and Macs are scarce; App builds it on one
     timeout-minutes: 20
     defaults:
       run:
@@ -26,9 +26,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - name: Release script tests
-        run: python3 -m unittest
-        working-directory: tools/release
 
   app:
     name: App (Swift)
@@ -57,3 +54,7 @@ jobs:
         working-directory: app
         env:
           HANSOM_HARNESS: ${{ runner.temp }}/Hansom.app/Contents/Resources/hansom-harness
+      # On a Mac, as a release is staged on one.
+      - name: Release script tests
+        run: python3 -m unittest
+        working-directory: tools/release

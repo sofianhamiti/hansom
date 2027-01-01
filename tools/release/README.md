@@ -2,7 +2,7 @@
 
 In the release pull request, add a section for the version to `CHANGELOG.md`, like those before it, with full links. It becomes the notes of the GitHub release.
 
-On the signing Mac, finish the production build, Apple notarization and Sparkle upgrade test. Keep the installer and feed in the package's assets directory and the build and upgrade receipts in its evidence directory. Fetch the exact approved release PR commit into the checkout.
+On the signing Mac, run `cargo test --locked` in `harness`: CI runs those tests on Linux. Then finish the production build, Apple notarization and Sparkle upgrade test. Keep the installer and feed in the package's assets directory and the build and upgrade receipts in its evidence directory. Fetch the exact approved release PR commit into the checkout.
 
     python3 tools/release/stage.py --s3 "$HANSOM_RELEASE_S3" --version "$VERSION" --pr "$PR" --head "$HEAD_SHA" --package "$PACKAGE"
 
