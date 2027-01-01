@@ -26,6 +26,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Release script tests
+        run: python3 -m unittest
+        working-directory: tools/release
 
   app:
     name: App (Swift)

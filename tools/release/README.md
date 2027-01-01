@@ -12,4 +12,4 @@ The publisher checks the approved PR head, waits for the protected CI checks, sq
 
 After an interruption, run the same command again from the same SageMaker home directory. It continues where it stopped, replaces an upload that was cut off, and removes the staged files once the release is verified. It changes nothing when the source, tag, draft or staged files differ from what was approved: read the error before you continue.
 
-After a change to these scripts, run `python3 -m unittest` in this directory.
+CI tests these scripts. To run the tests yourself, use `python3 -m unittest` in this directory.
