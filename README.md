@@ -10,7 +10,7 @@ Hansom operates the Mac apps you allow. Ask in its task bar using your chosen mo
 
 **This is an early version.** Hansom can miss a button that buys, sends or deletes. Watch it, and don't use it where a mistake would hurt.
 
-[See tested workflows and known limits](workflows/README.md)
+✅ 🟡 ❌ ⚪ [See which apps work so far](workflows/README.md), and tell us how yours did.
 
 ## Try asking
 
