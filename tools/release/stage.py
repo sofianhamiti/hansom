@@ -18,8 +18,8 @@ from release_io import INPUT_NAMES, REPO, file_sha256, split_s3
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 GIT_SHA = r"[0-9a-f]{40}"
-# What can change after the build: neither goes into the app.
-NOT_IN_APP = ("README.md", "app/Tests")
+# What can change after the build: none of it goes into the app.
+NOT_IN_APP = ("README.md", "CHANGELOG.md", "app/Tests")
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
@@ -38,8 +38,19 @@ def verify_source(tree, head):
          tree, head, "--", ".", *(":(exclude)" + path for path in NOT_IN_APP)], cwd=REPO_ROOT,
     )
     if diff.returncode == 1:
-        raise ValueError("the approved head differs from the built source in more than " + " and ".join(NOT_IN_APP))
+        raise ValueError("the approved head differs from the built source in more than " + ", ".join(NOT_IN_APP))
     diff.check_returncode()
+
+
+def changelog_notes(head, version):
+    """What CHANGELOG.md of the approved commit says under that version, without its heading."""
+    text = subprocess.check_output(["git", "show", f"{head}:CHANGELOG.md"], cwd=REPO_ROOT, text=True, encoding="utf-8")
+    sections = re.split(r"^## ", text, flags=re.MULTILINE)[1:]
+    found = [body.strip() for heading, _, body in (section.partition("\n") for section in sections)
+             if re.match(rf"\[?{re.escape(version)}(?:[\]\s]|$)", heading)]
+    if len(found) != 1 or not found[0]:
+        raise ValueError(f"CHANGELOG.md of the approved commit needs one section with text for {version}. Add it, or use --notes")
+    return found[0] + "\n"
 
 
 def verify_feed(path, version, dmg_length):
@@ -114,16 +125,20 @@ def main():
     parser.add_argument("--pr", required=True, type=int)
     parser.add_argument("--head", required=True, help="full approved git commit")
     parser.add_argument("--package", required=True, type=Path)
-    parser.add_argument("--notes", required=True, type=Path)
+    parser.add_argument("--notes", type=Path, help="release notes to use instead of the version's section in CHANGELOG.md")
     args = parser.parse_args()
     head = args.head.lower()
-    paths, manifest = prepare(args.package, args.notes, args.version, args.pr, head)
     location = f"{args.s3.rstrip('/')}/{args.version}/{head}"
     bucket, prefix = split_s3(location)
-    for name, path in paths.items():
-        put_immutable(bucket, f"{prefix}/{name}", path, manifest["files"][name])
-
     with tempfile.TemporaryDirectory() as directory:
+        notes = args.notes
+        if notes is None:
+            notes = Path(directory) / "release-notes.md"
+            notes.write_bytes(changelog_notes(head, args.version).encode("utf-8"))
+        paths, manifest = prepare(args.package, notes, args.version, args.pr, head)
+        for name, path in paths.items():
+            put_immutable(bucket, f"{prefix}/{name}", path, manifest["files"][name])
+
         path = Path(directory) / "manifest.json"
         path.write_bytes((json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8"))
         digest = file_sha256(path)

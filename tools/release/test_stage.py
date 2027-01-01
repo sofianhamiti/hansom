@@ -32,7 +32,10 @@ class StageTest(unittest.TestCase):
         (self.root / "README.md").write_text("new release")
         (self.root / "app/Tests").mkdir(parents=True)
         (self.root / "app/Tests/BarTests.swift").write_text("a fixed test")
-        self.git("add", "README.md", "app/Tests")
+        (self.root / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.30](https://example.org) - 2027-01-03\n\n- Later.\n\n"
+                                                "## [1.2.3](https://example.org) - 2027-01-02\n\n- **Ours.** Café.\n\n### More\n\n- Also ours.\n\n"
+                                                "## 1.2.2 - 2027-01-01\n\n- Before 1.2.3.\n\n## 1.2.1\n\n## 1.0.0\n\n- One.\n\n## 1.0.0\n\n- Two.\n", encoding="utf-8")
+        self.git("add", "README.md", "CHANGELOG.md", "app/Tests")
         self.head = self.git("commit-tree", self.git("write-tree"), "-m", "release")
         root_patch = patch.object(stage, "REPO_ROOT", self.root)
         root_patch.start()
@@ -87,6 +90,24 @@ length="7" sparkle:edSignature="fixture-signature"/></item></channel></rss>''')
         self.assertEqual(shlex.split(outputs[0]), ["python3", "tools/release/publish.py",
                          f"{prefix}/1.2.3/{self.head}/manifest.json", hashlib.sha256(uploads["manifest.json"]).hexdigest()])
         self.assertEqual(json.loads(uploads["manifest.json"]), self.prepare()[1])
+
+    def test_notes_are_the_section_of_the_version_unless_given(self):
+        ours = "- **Ours.** Café.\n\n### More\n\n- Also ours.\n"
+        self.assertEqual(stage.changelog_notes(self.head, "1.2.3"), ours)
+        self.assertEqual(stage.changelog_notes(self.head, "1.2.2"), "- Before 1.2.3.\n")
+        for version in ("1.2", "9.9.9", "1.2.1", "1.0.0"):  # part of a number, none, empty, twice
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "one section"):
+                stage.changelog_notes(self.head, version)
+
+        (self.root / "CHANGELOG.md").write_text("## 1.2.3\n\n- Not approved.\n")  # only what is in the approved commit counts
+        argv = ["stage.py", "--s3", "s3://example-bucket/p", "--version", "1.2.3", "--pr", "8", "--head", self.head, "--package", str(self.package)]
+        for extra, expect in [([], ours), (["--notes", str(self.notes)], "Changes in this release.\n")]:
+            staged = {}
+            with self.subTest(extra=extra), patch("sys.argv", argv + extra), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(stage, "put_immutable", side_effect=lambda _, key, path, record: staged.update({key.rsplit("/", 1)[1]: path.read_bytes()})):
+                stage.main()
+                self.assertEqual(staged["release-notes.md"].decode("utf-8"), expect)
+                self.assertEqual(json.loads(staged["manifest.json"])["files"]["release-notes.md"]["sha256"], hashlib.sha256(expect.encode("utf-8")).hexdigest())
 
     def test_rejects_source_change(self):
         (self.root / "source").write_text("different build input")
