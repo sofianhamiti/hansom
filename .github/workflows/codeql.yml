@@ -26,6 +26,7 @@ jobs:
       matrix:
         include:
           - { language: actions, build: none, os: ubuntu-latest, minutes: 15 }
+          - { language: python, build: none, os: ubuntu-latest, minutes: 15 }
           - { language: rust, build: none, os: ubuntu-latest, minutes: 30 }
           - { language: swift, build: manual, os: macos-26, minutes: 120 }
     steps:
