@@ -544,10 +544,11 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 d.bar.sendEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 28), modifierFlags: [], timestamp: 0, windowNumber: d.bar.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
             }
         }
-        click(d.bar.frame.width - 26)
+        let edge = view.contentView.convert(NSPoint(x: view.contentView.bounds.maxX, y: 0), to: nil).x  // a scroll bar that is always there takes room
+        click(edge - 26)
         try await d.settle(0.3)
         #expect(d.bar.model.sure == ids[39])
-        click(d.bar.frame.width - 40)
+        click(edge - 40)
         try await d.settle(0.3)
         left.removeLast()
         #expect(d.bar.model.earlier.map(\.id) == left && d.bar.model.chosen == ids[38])
@@ -713,6 +714,8 @@ extension BarTests {
             return find(desk.bar.contentView!)!
         }
         var top: Double { scroll.contentView.bounds.minY }
+        /// Where the rows end, in the window: a scroll bar that is always there takes room.
+        var edge: Double { scroll.contentView.convert(NSPoint(x: scroll.contentView.bounds.maxX, y: 0), to: nil).x }
         /// As a wheel does, by the real scroll view.
         func wheel(_ by: Int32) async throws {
             for _ in 0..<10 {
@@ -777,10 +780,11 @@ extension BarTests {
 
     /// The Mac says what a double-click is: up to seconds. And the row that is clicked is the one that is there.
     @Test(arguments: [false, true]) func aSlowDoubleClickIsNoYes(side: Bool) async throws {
-        let h = try await History(side: side), d = h.desk, x = d.bar.frame.width - 26
+        let h = try await History(side: side), d = h.desk
         defer { h.gone() }
         d.press(125, .command)
         try await d.settle(0.3)
+        let x = h.edge - 26
         h.click(x: x, y: 28)
         try await d.settle(0.6)
         #expect(d.bar.model.sure == h.ids[39])
@@ -812,7 +816,7 @@ extension BarTests {
                 at += BarView.row
             }
             guard let under else { continue }
-            h.click(x: h.scroll.contentView.convert(NSPoint(x: h.scroll.contentView.bounds.maxX, y: 0), to: nil).x - 26, y: 28)  // that bar can be one that takes room
+            h.click(x: h.edge - 26, y: 28)
             #expect(d.bar.model.sure == h.ids[under], "\(part): \(under), not \(h.ids.firstIndex { $0 == d.bar.model.sure } ?? -1)")
             seen += 1
         }
