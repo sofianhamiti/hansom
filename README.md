@@ -1,6 +1,6 @@
 <p><img src="assets/title.svg" width="100%" alt="Sit back. Hansom drives your Mac. Ask Hansom yourself, or let your agents ask. It uses your mouse and keyboard in the apps you choose. Move the mouse to take over."></p>
 
-<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Version 0.1.27 · Apple silicon, macOS 14 or later</sub></div>
+<div align="center"><a href="https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg"><img src="assets/download.svg" width="240" alt="Download for Mac"></a><br><sub>Apple silicon, macOS 14 or later</sub></div>
 
 <p><img src="assets/hero.svg" width="100%" alt="A drawn example: Hansom fills in a café's booking page, asks before it presses Book now, then puts the booking in the calendar."></p>
 
@@ -38,8 +38,6 @@ For LiteLLM or any other gateway that speaks OpenAI's chat format, choose **Othe
 </details>
 
 ## Use
-
-This branch includes features in the local 0.1.30 build.
 
 <table>
 <tr><td><b>Start</b></td><td><kbd>⌥</kbd> <kbd>Space</kbd>, or click the bow tie in the menu bar</td></tr>
