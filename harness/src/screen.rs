@@ -25,6 +25,8 @@ const PRESSABLE: [&str; 11] = [
 
 pub struct Frame {
     pub seq: i64,
+    /// On the desktop clock, comparable to the time a step was posted.
+    pub captured: f64,
     pub jpeg: Vec<u8>,
     pub w: i64,
     pub h: i64,
@@ -243,6 +245,7 @@ pub fn is_address(name: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct List {
+    pub pointed: Option<i64>,
     pub table: String,
     pub frame_seq: i64,
     pub w: i64,
@@ -266,6 +269,8 @@ struct Offscreen {
 
 #[derive(Deserialize)]
 pub struct ListMessage {
+    #[serde(default)]
+    pub pointed: Option<i64>,
     pub table: String,
     pub frame_seq: i64,
     pub frame: (i64, i64),
@@ -284,6 +289,7 @@ impl ListMessage {
         let (w, h) = self.frame;
         let text = |lines: Vec<String>| lines.iter().map(|l| clean(l, 6000)).filter(|l| !l.is_empty()).collect();
         List {
+            pointed: self.pointed,
             table: self.table,
             frame_seq: self.frame_seq,
             w,

@@ -116,6 +116,22 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         }
     }
 
+    @Test func copyAnswerKeepsLiteralCellsAndSingleColumns() {
+        let desk = Desk(), board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for cells in ["=B2*C2*D2\t_x_\t[1]\t\n\n\t\t\t\n# literal\t**hi**\n  ",
+                      "\n__init__\n\n- item\n[1]\nvalue  \n", "\t", "", "a\r\nb\r", "_e\u{301}_", "_é_",
+                      "```tsv\nx\n```\n```\nhttps://example.com\tR&amp;D"] {
+            let answer = "```tsv\n\(cells)\n```"
+            desk.bar.copy(answer, to: board)
+            #expect(Answer.styled(answer).string.utf8.elementsEqual(cells.utf8))
+            #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
+        }
+        let rich = "**Report**\n[Source](https://example.org)"
+        #expect(Answer.cells(rich) == nil && Answer.cells("```tsv\n```") == nil)
+        #expect(Answer.plain(rich) == "Report\nSource (https://example.org)")
+    }
+
     @Test func anAnswerCanBeSeenAgain() async throws {
         for way in Way.allCases where way != .elsewhere {
             let desk = Desk()
@@ -251,6 +267,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         func add(_ ago: Double, _ text: String, _ answer: String, _ session: UUID?, _ end: Usage.Task.End = .finished, agent: Bool? = nil, by provider: String? = nil) throws {
             var t = Usage.Task(at: Date() - ago, end: end, provider: provider ?? here, model: "m", text: text, log: "\(ago).jsonl")
             (t.session, t.agent) = (session, agent)
+            if provider == nil { t.destination = desk.worker.setup.settings.historyDestination }
             let said = String(decoding: try JSONSerialization.data(withJSONObject: [["role": "assistant", "parts": [["type": "text", "content": answer]]]]), as: UTF8.self)
             let span: [String: Any] = ["name": "invoke_agent Hansom", "attributes": [["key": "gen_ai.output.messages", "value": ["stringValue": said]]]]
             try JSONSerialization.data(withJSONObject: ["resourceSpans": [["scopeSpans": [["spans": [span]]]]]]).write(to: runs.appendingPathComponent(t.log!))
@@ -458,6 +475,174 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         #expect(!d.bar.model.points)
     }
 
+    /// Forty conversations, the newest first; the one of `turns` has three. In both forms of the bar.
+    @Test(arguments: [false, true]) func everyEarlierTaskIsInReachAndGoesAlone(side: Bool) async throws {
+        let d = Desk(), logs = d.worker.harness.logs, runs = logs.appendingPathComponent("runs"), usage = Usage(logs)
+        try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logs) }
+        let ids = (0..<40).map { _ in UUID() }, turns = 20
+        func add(_ i: Int, _ turn: Int = 0) throws {
+            var t = Usage.Task(at: Date() - Double(i) * 7000 + Double(turn), end: .finished, provider: "p", model: "m", text: turn == 0 ? "Task \(i)" : "More \(turn)", log: "\(i)-\(turn).jsonl")
+            t.session = ids[i]
+            let said = String(decoding: try JSONSerialization.data(withJSONObject: [["parts": [["content": "Answer \(i)-\(turn)"]]]]), as: UTF8.self)
+            let span: [String: Any] = ["name": "invoke_agent Hansom", "attributes": [["key": "gen_ai.output.messages", "value": ["stringValue": said]]]]
+            try JSONSerialization.data(withJSONObject: ["resourceSpans": [["scopeSpans": [["spans": [span]]]]]]).write(to: runs.appendingPathComponent(t.log!))
+            usage.add(t)
+        }
+        for i in ids.indices { try add(i) }
+        for turn in 1...2 { try add(turns, turn) }
+        func files() throws -> Set<String> { Set(try FileManager.default.contentsOfDirectory(atPath: runs.path)) }
+        func scroll(_ v: NSView) -> NSScrollView? { (v as? NSScrollView).flatMap { $0.documentView is NSTextView ? nil : $0 } ?? v.subviews.lazy.compactMap(scroll).first }
+        func top() throws -> Double { try #require(scroll(d.bar.contentView!)).contentView.bounds.minY }
+        d.bar.model.side = side
+        d.bar.ghost()
+        d.bar.open()
+        d.press(125)  // down, in the empty field
+        try await d.settle(0.3)
+        #expect(d.bar.lists && d.bar.model.earlier.map(\.id) == ids && d.bar.model.chosen == ids[0])
+        #expect(d.bar.frame.height < 420 && d.bar.frame.width == (side ? 340 : 600))
+        #expect(try top() == 0)
+
+        for _ in 0..<turns { d.press(125) }
+        try await d.settle(0.3)
+        let before = try top()
+        #expect(d.bar.model.chosen == ids[turns] && before > 100)
+        let all = try files()
+        d.press(51)
+        #expect(d.bar.model.sure == ids[turns])
+        d.press(36)  // too soon
+        d.press(53)  // no
+        #expect(d.bar.lists && d.bar.model.sure == nil && d.bar.model.earlier.count == 40)
+        d.press(51)
+        try await d.settle(0.3)
+        d.press(51)  // once more is no yes
+        #expect(d.bar.model.earlier.count == 40)
+        #expect(try files() == all)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: runs.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runs.path) }
+        d.press(36)
+        #expect(d.bar.model.deletionProblem != nil && d.bar.model.sure == nil)
+        #expect(try files() == all)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runs.path)
+        d.bar.retryDeletion()
+        try await d.settle(0.3)
+        #expect(d.bar.model.deletionProblem == nil)
+        var left = ids
+        left.remove(at: turns)
+        #expect(d.bar.model.earlier.map(\.id) == left && d.bar.model.chosen == ids[turns + 1] && d.bar.model.sure == nil)
+        #expect(try all.subtracting(files()) == ["20-0.jsonl", "20-1.jsonl", "20-2.jsonl"])
+        #expect(Usage(logs).sessions(.max).map(\.id) == left)
+        #expect(try abs(top() - before) < 30)  // the list stays where it was
+
+        // The last one, by the pointer: its cross, and "Delete" in that place.
+        d.press(125, .command)
+        try await d.settle(0.3)
+        let view = try #require(scroll(d.bar.contentView!))
+        #expect(d.bar.model.chosen == ids[39] && view.documentVisibleRect.maxY >= view.documentView!.frame.height - 1, "\(view.documentVisibleRect) \(view.documentView!.frame) \(ids.firstIndex(of: d.bar.model.chosen!)!)")
+        func click(_ x: Double) {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                d.bar.sendEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 28), modifierFlags: [], timestamp: 0, windowNumber: d.bar.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+            }
+        }
+        let edge = view.contentView.convert(NSPoint(x: view.contentView.bounds.maxX, y: 0), to: nil).x  // a scroll bar that is always there takes room
+        click(edge - 26)
+        try await d.settle(0.3)
+        #expect(d.bar.model.sure == ids[39])
+        click(edge - 40)
+        try await d.settle(0.3)
+        left.removeLast()
+        #expect(d.bar.model.earlier.map(\.id) == left && d.bar.model.chosen == ids[38])
+        #expect(view.documentVisibleRect.maxY <= view.documentView!.frame.height + 1)
+        d.press(36)  // the oldest opens
+        try await d.settle()
+        #expect(d.worker.phase == .answer("Answer 38-0") && !d.bar.lists)
+        // Letters are for the field, and then so are the keys.
+        d.bar.new()
+        d.press(125)
+        d.type("x")
+        #expect(!d.bar.lists)
+        d.press(51)
+        #expect(d.worker.recent(.max).count == 38)
+        // Down to the last one there is.
+        for s in d.worker.recent(.max).dropFirst() { _ = try d.worker.delete(s.removal) }
+        d.bar.new()
+        d.bar.list(false)
+        d.press(125)
+        d.press(51)
+        try await d.settle(0.3)
+        d.press(36)
+        #expect(d.worker.recent(.max).isEmpty && !d.bar.lists && !d.bar.model.recent && d.bar.isVisible)
+        #expect(try files().isEmpty)
+    }
+
+    /// A real click at the same screen point stops a paused task, whichever corner holds the bar.
+    @Test func atASideATaskCanBeChangedAndStopped() async throws {
+        let d = Desk(), free = NSScreen.withPointer.visibleFrame
+        // Other test processes can also be moving a bar. Keep these placements local to this process.
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let saved = defaults.volatileDomain(forName: domain)
+        defer { d.bar.orderOut(nil); defaults.setVolatileDomain(saved, forName: domain) }
+        func click(at point: NSPoint) async throws {
+            d.bar.pointer = { point }
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                d.bar.sendEvent(NSEvent.mouseEvent(with: type, location: d.bar.convertPoint(fromScreen: point), modifierFlags: [], timestamp: 0,
+                                                   windowNumber: d.bar.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+            }
+            try await d.settle()
+        }
+        for right in [false, true] {
+            for top in [false, true] {
+                let offset = NSPoint(x: right ? 100_000 : -100_000, y: top ? -8 : 8)
+                defaults.setVolatileDomain(saved.merging(["barPlace": NSStringFromPoint(offset)]) { _, new in new }, forName: domain)
+                d.bar.model.side = true
+                d.bar.ghost()
+                d.bar.show()
+                d.worker.started = Date() - 12
+                d.worker.doing = "Pressing Filters"
+                d.worker.phase = .working
+                try await d.settle(0.16)
+                let frame = d.bar.frame, stop = d.bar.dockStop, point = NSPoint(x: stop.midX, y: stop.midY)
+                #expect(frame.width * frame.height < 8_000 && frame.contains(stop))
+                #expect(stop.width >= 44 && stop.height >= 24)
+                #expect(right ? frame.maxX == free.maxX - 8 : frame.minX == free.minX + 8)
+                #expect(top ? frame.maxY == free.maxY - 8 : frame.minY == free.minY + 8)
+                d.bar.pointer = { NSPoint(x: stop.minX - 2, y: point.y) }
+                #expect(!d.worker.overStop())
+                d.bar.pointer = { point }
+                #expect(d.worker.overStop())
+                d.worker.doing = "Thinking"
+                d.bar.model.doingAt = Date() - 15
+                try await d.settle()
+                let waiting = d.bar.frame.size
+                #expect(waiting == frame.size && d.bar.dockStop == stop && d.worker.overStop())
+                d.worker.doing = "Pressing a button with a name much longer than what fits at the side of the screen"
+                try await d.settle()
+                let long = d.bar.frame.size
+                #expect(long.height > frame.height && d.bar.dockStop == stop && d.worker.overStop())
+                var paused = NSRect.zero
+                for goesOn in [nil, 3] {
+                    d.worker.phase = .paused(goesOn: goesOn)
+                    try await d.settle()
+                    paused = d.bar.frame
+                    #expect(paused.height > frame.height && d.bar.dockStop == stop && d.worker.overStop())
+                }
+                // Change is the button directly above Continue. Both are 24 pt tall.
+                let changeY = top ? paused.minY + 9 + 24 + 4 + 12 : stop.maxY + 4 + 24 + 4 + 12
+                try await click(at: NSPoint(x: paused.midX, y: changeY))
+                #expect(d.worker.phase == .paused(goesOn: nil) && d.bar.model.opened && d.editor != nil)
+                d.press(53)
+                d.bar.ghost()
+                try await d.settle()
+                #expect(d.bar.dockStop == stop && d.worker.phase == .paused(goesOn: nil))
+                try await click(at: point)
+                #expect(d.worker.phase == .stopped)
+                if ProcessInfo.processInfo.environment["HANSOM_DOCK_MEASURE"] != nil {
+                    print("dock right=\(right) top=\(top) working=\(frame) wait=\(waiting) long=\(long) paused=\(paused) Stop=\(stop) click=\(point)")
+                }
+            }
+        }
+    }
+
     @Test func atASideThePillStandsUprightAndAClickOpensIt() async throws {
         let d = Desk(), free = NSScreen.withPointer.visibleFrame
         d.bar.open()
@@ -500,6 +685,165 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
             #expect(free.contains(d.bar.frame))
             d.bar.clickElsewhere()
             try await d.settle(0.3)
+        }
+    }
+}
+
+extension BarTests {
+    @MainActor fileprivate final class History {
+        let desk = Desk(), ids = (0..<40).map { _ in UUID() }
+        var runs: URL { desk.worker.harness.logs.appendingPathComponent("runs") }
+        init(side: Bool) async throws {
+            try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+            for i in ids.indices {
+                var t = Usage.Task(at: Date() - Double(i) * 7000, end: .finished, provider: "p", model: "m", text: "Task \(i)", log: "\(i).jsonl")
+                t.session = ids[i]
+                try Data().write(to: runs.appendingPathComponent(t.log!))
+                Usage(desk.worker.harness.logs).add(t)
+            }
+            desk.bar.model.side = side
+            desk.bar.ghost()
+            desk.bar.open()
+            desk.press(125)
+            try await desk.settle(0.3)
+        }
+        func gone() { try? FileManager.default.removeItem(at: runs.deletingLastPathComponent()) }
+        var left: [UUID] { Usage(desk.worker.harness.logs).sessions(.max).map(\.id) }
+        var scroll: NSScrollView {
+            func find(_ v: NSView) -> NSScrollView? { (v as? NSScrollView).flatMap { $0.documentView is NSTextView ? nil : $0 } ?? v.subviews.lazy.compactMap(find).first }
+            return find(desk.bar.contentView!)!
+        }
+        var top: Double { scroll.contentView.bounds.minY }
+        /// Where the rows end, in the window: a scroll bar that is always there takes room.
+        var edge: Double { scroll.contentView.convert(NSPoint(x: scroll.contentView.bounds.maxX, y: 0), to: nil).x }
+        /// As a wheel does, by the real scroll view.
+        func wheel(_ by: Int32) async throws {
+            for _ in 0..<10 {
+                let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: by / 10, wheel2: 0, wheel3: 0)!
+                scroll.scrollWheel(with: NSEvent(cgEvent: e)!)
+            }
+            try await desk.settle(0.4)
+        }
+        /// The knob of the scroll bar, dragged: what AppKit does with each move of it.
+        func drag(to part: Double) async throws {
+            let real = scroll.verticalScroller!, knob = Knob(frame: real.frame)
+            scroll.verticalScroller = knob
+            knob.doubleValue = part
+            knob.sendAction(real.action, to: real.target)
+            scroll.verticalScroller = real
+            try await desk.settle(0.4)
+        }
+        final class Knob: NSScroller { override var hitPart: NSScroller.Part { .knob } }
+        func click(x: Double, y: Double, count: Int = 1) {
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                desk.bar.sendEvent(NSEvent.mouseEvent(with: t, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: 0, windowNumber: desk.bar.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)!)
+            }
+        }
+    }
+
+    /// The wheel or the scroll bar moves the list, not what the keys are at: then the first key brings that back, and does no more.
+    @Test(arguments: [false, true], [false, true]) func whatIsOutOfSightIsNotDeleted(side: Bool, bar: Bool) async throws {
+        let h = try await History(side: side), d = h.desk
+        defer { h.gone() }
+        func away() async throws {
+            if bar { try await h.drag(to: 0.9) } else { try await h.wheel(-600) }
+            #expect(h.top > 100)
+        }
+        #expect(d.bar.model.chosen == h.ids[0] && h.top == 0)
+        for key in [UInt16(51), 36] {
+            try await away()
+            d.press(key)
+            #expect(d.bar.model.sure == nil && d.bar.lists)
+            try await d.settle(0.3)
+            #expect(h.top == 22 && d.bar.model.chosen == h.ids[0])
+        }
+        // Asked, and then scrolled away, or away and back: no longer asked.
+        for back in [false, true] {
+            d.press(51)
+            #expect(d.bar.model.sure == h.ids[0])
+            try await away()
+            #expect(d.bar.model.sure == nil)
+            if back { if bar { try await h.drag(to: 0) } else { try await h.wheel(3000) } }
+            #expect(h.left == h.ids)
+            if !back { d.press(36) }
+            try await d.settle(0.3)
+        }
+        #expect(h.left == h.ids && d.bar.lists && d.bar.model.sure == nil)
+        // In sight, asked and answered: that one, and no other.
+        d.press(125)
+        try await d.settle(0.3)
+        d.press(51)
+        try await d.settle(0.3)
+        d.press(36)
+        #expect(h.left == [h.ids[0]] + h.ids[2...])
+    }
+
+    /// The Mac says what a double-click is: up to seconds. And the row that is clicked is the one that is there.
+    @Test(arguments: [false, true]) func aSlowDoubleClickIsNoYes(side: Bool) async throws {
+        let h = try await History(side: side), d = h.desk
+        defer { h.gone() }
+        d.press(125, .command)
+        try await d.settle(0.3)
+        let x = h.edge - 26
+        h.click(x: x, y: 28)
+        try await d.settle(0.6)
+        #expect(d.bar.model.sure == h.ids[39])
+        for n in 2...3 {
+            h.click(x: x, y: 28, count: n)
+            try await d.settle(0.3)
+        }
+        #expect(h.left == h.ids && d.bar.model.sure == h.ids[39])
+        h.click(x: x - 14, y: 28)
+        try await d.settle(0.3)
+        #expect(h.left == h.ids.dropLast() && d.bar.model.sure == nil)
+        h.click(x: x, y: 28, count: 2)  // the row that came there
+        #expect(d.bar.model.sure == nil && h.left.count == 39)
+    }
+
+    /// Wherever the list is, the cross that is clicked is of the row that is there.
+    @Test(arguments: [false, true]) func theRowThatIsClickedIsTheOneThatIsThere(side: Bool) async throws {
+        let h = try await History(side: side), d = h.desk
+        defer { h.gone() }
+        let days = d.bar.model.earlier.indices.filter(d.bar.startsDay)
+        var seen = 0
+        for part in [1, 0.2, 0.45, 0.8, 0, 0.6] {
+            try await h.drag(to: part)
+            let y = h.top + h.scroll.documentVisibleRect.height - 14  // 28 above the edge of the bar
+            var under: Int?, at = 0.0
+            for i in h.ids.indices {
+                if days.contains(i) { at += BarView.day }
+                if at + 3 < y, y < at + BarView.row - 3 { under = i }
+                at += BarView.row
+            }
+            guard let under else { continue }
+            h.click(x: h.edge - 26, y: 28)
+            #expect(d.bar.model.sure == h.ids[under], "\(part): \(under), not \(h.ids.firstIndex { $0 == d.bar.model.sure } ?? -1)")
+            seen += 1
+        }
+        #expect(seen > 3)
+    }
+
+    /// Point and speaking take the place of the list: its question is gone, and Return is for them.
+    @Test func underPointOrSpeechTheListTakesNoKeys() async throws {
+        for speaks in [false, true] {
+            let h = try await History(side: false), d = h.desk
+            defer { h.gone() }
+            d.press(51)
+            #expect(d.bar.model.sure == h.ids[0])
+            try await d.settle(0.3)
+            d.voice.says = "hello"
+            if speaks { d.bar.listen() } else { d.worker.pointing.arm() }
+            #expect(!d.bar.lists)
+            for key in speaks ? [UInt16(36)] : [125, 51] { d.press(key) }
+            try await d.settle(0.3)
+            #expect(d.bar.model.sure == nil && h.left == h.ids)
+            if speaks { #expect(d.bar.model.text == "hello" || d.worker.phase != .idle) } else {
+                d.bar.dismissPoint()
+                try await d.settle(0.3)
+                #expect(d.bar.lists && d.bar.model.sure == nil)
+                d.press(36)  // not asked any more: it opens
+                #expect(!d.bar.lists && h.left == h.ids)
+            }
         }
     }
 }

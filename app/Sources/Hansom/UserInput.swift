@@ -6,7 +6,7 @@ final class UserInput {
     /// `acted`: a scroll, a modifier, or a shortcut that goes to another app or to Hansom.
     enum Act { case moved, clicked, typed, acted, escaped, escapedTwice }
 
-    var told: (Act) -> Void = { _ in }
+    var told: (Act, CGEvent) -> Void = { _, _ in }
     /// Hansom's own shortcuts.
     var ours: () -> [Shortcut?] = { [] }
     /// The pointer moved, by the user's hand or by Hansom.
@@ -14,6 +14,19 @@ final class UserInput {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var rule = Rule()
+    /// A local assistant needs its own keyboard and mouse while a document is approved.
+    static func endsHost(_ act: Act, event: CGEvent, editor: pid_t?, overBar: Bool, overStop: Bool,
+                         hasKeyWindow: Bool, frontmost: @autoclosure () -> pid_t?) -> Bool {
+        if act == .escapedTwice { return true }
+        let target = pid_t(exactly: event.getIntegerValueField(.eventTargetUnixProcessID)).flatMap { $0 > 0 ? $0 : nil }
+        if act == .clicked, overBar, target == nil || target == getpid() { return overStop }
+        guard act == .clicked || act == .typed || act == .escaped else { return false }
+        // A nonactivating panel can own the keyboard while the editor is still frontmost.
+        if act != .clicked, target == nil, hasKeyWindow { return false }
+        let recipient = target ?? (act == .clicked ? Behind.app(at: event.location) : frontmost())
+        return recipient == nil || recipient == editor
+    }
+
     /// The last click on another app, Command+Tab or Spotlight: how a user goes to another app.
     private(set) var switchedAt = 0.0
     /// The last click, Return or shortcut: it may open another app.
@@ -69,7 +82,7 @@ final class UserInput {
             if type == .mouseMoved || type == .leftMouseDown, !byUser { me.rule.jumped() }
             if byUser { me.noteSwitch(type, event) }
             if byUser, type.rawValue != UserInput.swipe, let act = me.rule.act(type, key: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags, to: event.location, at: now()) {
-                me.told(act == .typed && NSEvent(cgEvent: event).map { me.ours().contains(Shortcut($0)) } == true ? .acted : act)
+                me.told(act == .typed && NSEvent(cgEvent: event).map { me.ours().contains(Shortcut($0)) } == true ? .acted : act, event)
             }
             return Unmanaged.passUnretained(event)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())

@@ -1,0 +1,26 @@
+name: I tried a workflow
+description: Tell us what worked, where you took over, or where Hansom got stuck.
+title: "[Workflow] "
+body:
+  - type: markdown
+    attributes:
+      value: Use invented details. Please leave out private documents, screenshots, and task logs.
+  - type: textarea
+    id: job
+    attributes:
+      label: Which app did you use, and what did you ask Hansom to do?
+      placeholder: In TextEdit, replace the selected paragraph with two lines.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened when you checked the result?
+      description: Mention anything that changed unexpectedly, any step you did yourself, or a shortcut Hansom missed.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Which versions and model did you use, if known?
+      description: Hansom, the app, macOS, and whether you asked Hansom directly or used another assistant.

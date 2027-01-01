@@ -76,7 +76,7 @@ final class App: NSObject, NSApplicationDelegate {
         setup.refresh()
         if !setup.allowed || !settings.wasSetUp || settings.settingUp {
             settings.settingUp = true
-            showSettings()
+            show(nil)
         } else {
             meetAgents()
             if !settings.works { worker.checkModel() }
@@ -110,7 +110,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if settings.settingUp { showSettings() } else { ask() }
+        if settings.settingUp { show(nil) } else { ask() }
         return false
     }
 
@@ -148,7 +148,7 @@ final class App: NSObject, NSApplicationDelegate {
         setup.refresh()
         let atEnd = setup.done
         if !worker.busy, !setup.allowed || settings.settingUp && !atEnd {
-            showSettings()
+            show(nil)
             return true
         }
         if atEnd { first?.close() }
@@ -212,8 +212,8 @@ final class App: NSObject, NSApplicationDelegate {
                 alone = false
                 holding?.invalidate()
             } else if alone, !bar.isKeyWindow, e.window !== bar, ![.flagsChanged, .scrollWheel].contains(e.type) {  // a slow ⌥2
-                (alone, talking, bar.model.held) = (false, nil, false)
-                voice.cancel()
+                (alone, talking) = (false, nil)
+                bar.drop()
                 if worker.phase == .idle { bar.orderOut(nil) }
             }
         }
@@ -229,19 +229,15 @@ final class App: NSObject, NSApplicationDelegate {
         guard keys == settings.talk, voice.model == .ready, !settings.settingUp else { return }
         holding = .scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
             guard let self else { return }
-            (talking, bar.model.held) = (keys, true)
-            worker.pause(moved: false)
-            voice.listen()
-            bar.show()  // the keyboard stays with the app until the key is let go
+            talking = keys
+            bar.hold()
         }
     }
 
     func released(_ keys: Shortcut) {
         if talking == keys {
-            (talking, bar.model.held) = (nil, false)
-            if bar.isVisible { bar.open() }  // now the keyboard is the bar's: Return may come before the last word
-            if voice.listening { bar.heard(start: false) }
-            return
+            talking = nil
+            return bar.release()
         }
         if talking == nil { holding?.invalidate() }
         if keys == settings.shortcut {
@@ -295,6 +291,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
         own.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         own.addItem(withTitle: "Close", action: #selector(NSWindow.performClose), keyEquivalent: "w")
+        own.addItem(withTitle: "Quit Hansom", action: #selector(NSApplication.terminate), keyEquivalent: "q").target = NSApp
         main.addItem(withTitle: "Hansom", action: nil, keyEquivalent: "").submenu = own
         main.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
         return main
@@ -306,13 +303,13 @@ final class App: NSObject, NSApplicationDelegate {
         if settings.works, setup.model == .ok { try? worker.tellSettings() } else { worker.checkModel() }
     }
 
-    @objc func showSettings() { show(nil) }
+    @objc func showSettings() { show(nil, forSetup: false) }
 
     private lazy var usage = UsageView.Model()
     private lazy var usageWindow: NSWindow = {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 720), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: true)
         (w.title, w.isReleasedWhenClosed, w.contentMinSize) = ("Usage", false, NSSize(width: 680, height: 420))
-        w.contentView = NSHostingView(rootView: UsageView(model: usage, settings: settings))
+        w.contentView = NSHostingView(rootView: UsageView(model: usage, settings: settings) { [weak self] in self?.show(.general) })
         w.center()
         return w
     }()
@@ -324,11 +321,17 @@ final class App: NSObject, NSApplicationDelegate {
         usageWindow.makeKeyAndOrderFront(nil)
     }
 
-    /// The settings at that page, or as they were left. Before the first start is over: its own window.
-    func show(_ page: SettingsView.Page?) {
+    /// Task entry can open Welcome. The Settings command and a named preference page remain available during setup.
+    func show(_ page: SettingsView.Page?, forSetup: Bool = true) {
         setup.refresh()
-        let starts = !setup.allowed || page == nil && settings.settingUp, w = (starts ? first : window) ?? make(starts)
-        if starts { first = w } else { window = w }
+        let starts = forSetup && page == nil && (!setup.allowed || settings.settingUp), w = (starts ? first : window) ?? make(starts)
+        if starts {
+            window?.orderOut(nil)
+            first = w
+        } else {
+            first?.orderOut(nil)
+            window = w
+        }
         if let page, let i = SettingsView.Page.allCases.firstIndex(of: page), !starts { tabs.selectedTabViewItemIndex = i }
         if bar.isVisible, !worker.busy { bar.orderOut(nil) }
         if setup.model == .unknown { worker.checkModel() }

@@ -98,6 +98,16 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// A new stream delivers the current window even when an input left its pixels unchanged.
+    func refresh() {
+        queue.async { [self] in
+            guard !stopped else { return }
+            close()
+            grayAt = now()
+            look()
+        }
+    }
+
     /// Called four times a second: the windows may have opened, moved or gone.
     func look() {
         queue.async { [self] in

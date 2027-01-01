@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import CryptoKit
 import ServiceManagement
 
 /// What the user chose. It is kept by macOS with the app's other preferences;
@@ -30,6 +31,7 @@ final class Settings: ObservableObject {
     static let levels = [("", "Low"), ("medium", "Medium"), ("high", "High")]
     static let lookups = [("chatgpt", "ChatGPT (chatgpt.com)"), ("claude", "Claude (claude.ai)"), ("google", "Google AI Mode (google.com)")]
 
+    let guides: TaskGuides
     private let store: UserDefaults
     /// Something the harness should know has changed.
     var changed: () -> Void = {}
@@ -37,6 +39,7 @@ final class Settings: ObservableObject {
     /// The user said which one: until then nothing is asked of any.
     @Published private(set) var picked = false
     func pick(_ one: Provider) {
+        hostOnly = false
         (provider, picked) = (one, true)
         save("provider", one.rawValue)
     }
@@ -61,7 +64,9 @@ final class Settings: ObservableObject {
     /// With OpenRouter: only companies that do not keep what they are sent.
     @Published var keepsNothing: Bool { didSet { save("keeps nothing", keepsNothing) } }
     /// Sign-ins to AWS since the start: the same profile may be another account now.
-    var signIns = 0
+    var signIns = 0 {
+        didSet { store.set(UUID().uuidString, forKey: "history sign-in " + provider.rawValue); guides.clear() }
+    }
     /// What the provider offers, and the settings that was for.
     @Published var offered: (to: String, models: [Choice]) = ("", [])
     @Published var profile: String { didSet { save("profile", profile) } }
@@ -87,8 +92,22 @@ final class Settings: ObservableObject {
     @Published var browser: String { didSet { save("browser", browser) } }
     /// Other agents may give it tasks.
     @Published var agents: Bool { didSet { store.set(agents, forKey: "agents"); if !settingUp { tellAgents() } } }
+    /// Host access is opt-in. Each window still needs a separate local approval.
+    @Published var hostControl: Bool { didSet { store.set(hostControl, forKey: "hostControl") } }
+    @Published private(set) var hostOnly: Bool { didSet { store.set(hostOnly, forKey: "hostOnly") } }
+    func useHost() {
+        (hostOnly, hostControl, agents) = (true, true, true)
+    }
     /// By `Harness.keep`. A task under way writes on in its deleted file, which is gone when it closes.
     @Published var keepLogs: Int { didSet { store.set(keepLogs, forKey: "keep logs"); Harness.clean() } }
+    /// File names and session IDs only. Unfinished confirmed deletions survive a relaunch.
+    var pendingDeletions: [String: [String]] {
+        get { store.dictionary(forKey: "pending task deletions") as? [String: [String]] ?? [:] }
+        set {
+            if newValue.isEmpty { store.removeObject(forKey: "pending task deletions") }
+            else { store.set(newValue, forKey: "pending task deletions") }
+        }
+    }
     /// The new choice, while the user is asked if older logs may go.
     @Published var keepFewer: Int?
     /// The agents that know of it.
@@ -106,6 +125,7 @@ final class Settings: ObservableObject {
 
     init(store: UserDefaults = .standard) {
         self.store = store
+        guides = TaskGuides(store: store)
         store.register(defaults: ["region": "us-east-1", "talk": [kVK_RightOption, 0]])
         func text(_ name: String) -> String { store.string(forKey: name) ?? "" }
         let provider = Provider(rawValue: text("provider")) ?? .bedrock
@@ -120,12 +140,13 @@ final class Settings: ObservableObject {
         keepsNothing = store.object(forKey: "keeps nothing") as? Bool ?? (store.object(forKey: "works") == nil && store.object(forKey: "provider") == nil)
         (access, microphone, behind) = (Access(store), store.stringArray(forKey: "microphone") ?? [], store.bool(forKey: "behind"))
         (agents, look, keepLogs) = (Agents.allowed(store), text("look"), Harness.keep(store))
+        (hostControl, hostOnly) = (store.bool(forKey: "hostControl"), store.bool(forKey: "hostOnly"))
         thinking = min(max(0, store.integer(forKey: "thinking")), Self.levels.count - 1)
         func keys(_ name: String) -> Shortcut? { (store.array(forKey: name) as? [Int]).flatMap { $0.count == 2 ? Shortcut(key: $0[0], modifiers: $0[1]) : nil } }
         let usual = [optionKey, controlKey | optionKey, optionKey | shiftKey].map { Shortcut(key: kVK_Space, modifiers: $0) }
         shortcut = keys("shortcut") ?? (store.object(forKey: "shortcut") == nil ? usual.first { $0.problem == nil } : nil)
         talk = keys("talk")
-        picked = store.object(forKey: "provider") != nil || wasSetUp
+        picked = store.object(forKey: "provider") != nil || store.object(forKey: "works") != nil
         store.set(chatGPT, forKey: "chatgpt")
         store.set(keepsNothing, forKey: "keeps nothing")  // on for whoever starts now, and it stays on once they are set up
         key = Self.key(for: keyPlace)
@@ -152,6 +173,7 @@ final class Settings: ObservableObject {
 
     private func save(_ name: String, _ value: Any) {
         store.set(value, forKey: name)
+        if !guides.selected.isEmpty { guides.providerChanged(to: guideConnection) }
         changed()
     }
 
@@ -218,7 +240,7 @@ final class Settings: ObservableObject {
         let home = NSHomeDirectory(), app = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"
         return [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", home + "/.npm-global/bin", home + "/.volta/bin", home + "/.bun/bin", app, home + app, codexFolder.path].map { $0 + "/codex" }.first(where: FileManager.default.isExecutableFile)
     }
-    var filledIn: Bool { picked && !model.isEmpty && signedIn }
+    var filledIn: Bool { !hostOnly && picked && !model.isEmpty && signedIn }
 
     /// The AWS profile that a sign-in in the browser makes.
     static let ownProfile = "hansom"
@@ -231,11 +253,14 @@ final class Settings: ObservableObject {
     }
 
     /// A model has answered once: the first start is over.
-    var wasSetUp: Bool { store.object(forKey: "works") != nil }
+    var wasSetUp: Bool { store.object(forKey: "works") != nil || store.bool(forKey: "completedHostSetup") }
     /// The first start is not over, also after the restart that Screen Recording needs. It ends when the window that says "ready" is closed.
     var settingUp: Bool {
         get { store.bool(forKey: "setting up") }
-        set { store.set(newValue, forKey: "setting up") }
+        set {
+            store.set(newValue, forKey: "setting up")
+            if !newValue, hostOnly { store.set(true, forKey: "completedHostSetup") }
+        }
     }
     /// The model and sign-in that answered last, so that a normal start does not ask again.
     var works: Bool {
@@ -243,6 +268,24 @@ final class Settings: ObservableObject {
         set { store.set(newValue ? connection : "", forKey: "works") }
     }
     var connection: String { ([provider.rawValue, address, model, profile, region] + (thinking == 0 ? [] : ["\(thinking)"]) + (aws == .profile ? [] : [aws.rawValue]) + (keepsNothing ? ["private"] : [])).joined(separator: "|") }
+
+    /// Only an opaque destination stamp is written to a task. Its key stays in this local preferences domain.
+    private lazy var historyKey: SymmetricKey = {
+        let name = "history routing key"
+        if let bytes = store.data(forKey: name), bytes.count == 32 { return SymmetricKey(data: bytes) }
+        let key = SymmetricKey(size: .bits256)
+        store.set(key.withUnsafeBytes { Data($0) }, forKey: name)
+        return key
+    }()
+
+    var historyDestination: String {
+        let login = (provider == .bedrock && aws != .key || plan) ? store.string(forKey: "history sign-in " + provider.rawValue) ?? "" : ""
+        var route = [provider.rawValue, address, plan ? "plan" : "", provider == .bedrock ? region : "",
+                     provider == .bedrock ? aws.rawValue : "", harnessProfile, key, login]
+        if provider == .openrouter { route.append(keepsNothing ? "zero retention" : "standard routing") }
+        let bytes = (try? JSONEncoder().encode(route)) ?? Data()
+        return Data(HMAC<SHA256>.authenticationCode(for: bytes, using: historyKey)).base64EncodedString()
+    }
 
     // MARK: lists to choose from
 
@@ -308,6 +351,7 @@ final class Settings: ObservableObject {
         }
         guard address == keyPlace else { return }
         key = Self.key(for: address)
+        guides.clear()
         works = false
         changed()
     }
@@ -362,5 +406,27 @@ struct Shortcut: Equatable {
             $0[kHISymbolicHotKeyEnabled] as? Bool == true && $0[kHISymbolicHotKeyCode] as? Int == key && $0[kHISymbolicHotKeyModifiers] as? Int == modifiers
         }
         return taken ? "macOS uses \(text). Choose another one." : nil
+    }
+}
+
+extension Settings {
+    var guideConnection: String { connection + "|" + historyDestination }
+
+    var guideProvider: String {
+        if plan { return "ChatGPT" }
+        switch provider {
+        case .local: return runner.name + " on this Mac"
+        case .other, .azure:
+            guard let url = URL(string: address), let host = url.host, !host.isEmpty else { return provider.rawValue }
+            // A local number identifies the configured account/route without exposing a URL path, query or credential.
+            guard url.scheme == "https" || url.scheme == "http" else { return provider.rawValue }
+            let pref = "guide destination numbers"
+            var routes = store.dictionary(forKey: pref) as? [String:Int] ?? [:]
+            let stamp = historyDestination
+            let number = routes[stamp] ?? ((routes.values.filter { (1..<Int.max).contains($0) }.max() ?? 0) + 1)
+            if routes[stamp] == nil { routes[stamp] = number; store.set(routes, forKey: pref) }
+            return host + (url.port.map { ":\($0)" } ?? "") + " · Connection \(number)"
+        default: return provider.rawValue
+        }
     }
 }

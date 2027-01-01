@@ -57,6 +57,15 @@ struct AXNode {
     var parent: AXNode? { node(kAXParentAttribute) }
     var focused: AXNode? { node(kAXFocusedUIElementAttribute) }
     var isText: Bool { Self.textRoles.contains(role) }
+    /// Read the protection attributes before querying content from this node.
+    var mayReadContent: Bool {
+        let item = reading([kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent"])
+        return Self.mayReadContent(role: item.role, subrole: item.subrole, protected: item.attr("AXProtectedContent") as? Bool == true)
+    }
+    static func mayReadContent(role: String, subrole: String, protected: Bool) -> Bool {
+        !role.isEmpty && !protected && !isSecure(role, subrole)
+    }
+
     var isSecure: Bool { Self.isSecure(role, subrole) }
 
     /// An incrementor is a number field of a web page, or the month, day or year of a date field.
@@ -172,10 +181,14 @@ enum WakeUp {
         if node.attr("AXManualAccessibility") as? Bool == true { return }
         if node.set("AXManualAccessibility", kCFBooleanTrue) { return woken.append((app, "AXManualAccessibility")) }
         // Chrome says that this failed, and does it. Safari lists its pages anyway.
-        guard app.bundleURL.map(Opener.isBrowser) == true, app.bundleIdentifier?.hasPrefix("com.apple.") == false,
-              node.attr("AXEnhancedUserInterface") as? Bool == false else { return }
-        _ = node.set("AXEnhancedUserInterface", kCFBooleanTrue)
-        if node.attr("AXEnhancedUserInterface") as? Bool == true { woken.append((app, "AXEnhancedUserInterface")) }
+        let attribute = "AXEnhancedUserInterface"
+        guard node.attr(attribute) as? Bool == false else { return }
+        // Some native editors expose their document only while enhanced accessibility is enabled.
+        // Chromium also implements the setter on versions that report it as read-only.
+        let chromium = app.bundleURL.map(Opener.isBrowser) == true && app.bundleIdentifier?.hasPrefix("com.apple.") == false
+        guard chromium || node.settable(attribute) else { return }
+        _ = node.set(attribute, kCFBooleanTrue)
+        if node.attr(attribute) as? Bool == true { woken.append((app, attribute)) }
     }
 
     static func undo() {

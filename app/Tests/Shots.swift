@@ -8,6 +8,9 @@ import Testing
 func picturesOfTheBar() throws { try Shots.run(to: ProcessInfo.processInfo.environment["HANSOM_SHOTS"]!) }
 
 @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_SHOTS"] != nil))
+func picturesOfPointing() throws { try Shots.pointing(ProcessInfo.processInfo.environment["HANSOM_SHOTS"]!) }
+
+@MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_SHOTS"] != nil))
 func picturesOfTheSettings() throws { try Shots.settings(ProcessInfo.processInfo.environment["HANSOM_SHOTS"]!) }
 
 @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_SHOTS"] != nil))
@@ -94,10 +97,60 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         }
     }
 
+    /// Offscreen fixtures. The accessibility reference is never queried and no app content is read.
+    static func pointing(_ folder: String) throws {
+        _ = NSApplication.shared
+        let suite = "hansom.shots.pointing.\(UUID())"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set("profile", forKey: "aws")
+        let worker = Worker(setup: Setup(settings: Settings(store: store)), harness: Harness(logs: FileManager.default.temporaryDirectory.appendingPathComponent(suite)))
+        let voice = FakeVoice(), bar = HiddenBar(worker: worker, voice: voice, settings: { _ in })
+        voice.model = .ready
+        let pointing = worker.pointing
+        let content = PointedItem.Content(role: "AXTextArea", label: "Workshop description", text: "Bring a notebook to the workshop.", selection: true,
+                                          complete: true, selectedRange: NSRange(location: 0, length: 32))
+        let item = PointedItem(app: .current, at: .zero, node: AXNode(pid: getpid()),
+                               place: .init(pid: getpid(), window: 1, windowFrame: .zero, objectFrame: .zero),
+                               content: content, appName: "TextEdit", editable: true)
+        func shot(_ name: String) throws {
+            let view = BarView(worker: worker, voice: voice, model: bar.model, bar: bar)
+                .background(Color(nsColor: .windowBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: Bar.corner))
+            try draw(view, "\(folder)/point-\(name)")
+        }
+        try shot("entry")
+        pointing.arm()
+        try shot("choose")
+        let blocked = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+        pointing.pick(at: .zero) { _ in
+            try PointedItem.checkAccess(to: blocked, using: Access(store))
+            throw Refused("Fixture expected a disabled app.")
+        }
+        try shot("app-off")
+        pointing.arm()
+        pointing.message = PointedItem.unavailable
+        try shot("unsupported")
+        pointing.clear()
+        (pointing.item, pointing.message) = (item, "The attendee should bring a notebook.")
+        try shot("answer")
+        pointing.mode = .search
+        try shot("search")
+        (pointing.mode, bar.model.side) = (.edit, true)
+        RunLoop.main.run(until: Date() + 0.05)
+        pointing.proposal = "Please bring a notebook to the workshop."
+        try shot("review-side")
+        (pointing.mode, pointing.draft) = (.task, "Change this description.")
+        (worker.phase, bar.model.opened) = (.paused(goesOn: nil), true)
+        try shot("correction")
+    }
+
     /// The usage window with made-up tasks, and the card of one.
     static func usage(_ folder: String) throws {
         let settings = Settings(store: UserDefaults(suiteName: "hansom.shots.usage")!), model = UsageView.Model(Usage(FileManager.default.temporaryDirectory.appendingPathComponent("none")))
-        try draw(UsageView(model: model, settings: settings).frame(width: 720, height: 420).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u0-none")
+        try draw(UsageView(model: model, settings: settings, openLogSettings: {}).frame(width: 720, height: 420).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u0-none")
+        let offStore = UserDefaults(suiteName: "hansom.shots.usage.off")!
+        offStore.set(0, forKey: "keep logs")
+        try draw(UsageView(model: model, settings: Settings(store: offStore), openLogSettings: {}).frame(width: 720, height: 420).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u0-off")
         let names = ["How high is the Matterhorn?", "Compare three flats in Lisbon with a balcony, a fast Wi-Fi and a quiet bedroom, and tell me which one to take", "Fill in the booking form", "Find the invoice in Finder", "Which trains go to Ghent tomorrow morning?"]
         for i in 0..<140 {
             var t = Usage.Task(at: Date() - Double(i * i % 97) * 26_000, took: Double(5 + i * 23 % 140), end: i % 19 == 3 ? .stopped : i % 23 == 5 ? .problem : .finished, provider: "Amazon Bedrock", model: "us.openai.gpt-6.1-sol", text: names[i % 5])
@@ -106,9 +159,9 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
             model.tasks.append(t)
         }
         model.tasks.sort { $0.at > $1.at }
-        try draw(UsageView(model: model, settings: settings).frame(width: 720, height: 900).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u1-month")
+        try draw(UsageView(model: model, settings: settings, openLogSettings: {}).frame(width: 720, height: 900).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u1-month")
         (model.span, model.metric, model.open) = (.week, .saved, "all\(model.tasks[1].id)")
-        try draw(UsageView(model: model, settings: settings).frame(width: 720, height: 1100).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u2-week-open")
+        try draw(UsageView(model: model, settings: settings, openLogSettings: {}).frame(width: 720, height: 1100).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/u2-week-open")
         try draw(Facts(task: model.tasks[1]).padding(13).frame(width: 260).background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .windowBackgroundColor))), "\(folder)/u3-card")
     }
 
@@ -152,6 +205,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         (settings.provider, settings.thinking, voice.model, settings.sites) = (.bedrock, 2, .ready, ["google", "chatgpt"])
         settings.microphone = ["gone", "AirPods Pro"]
         settings.access.every = false
+        settings.hostControl = true
         for page in SettingsView.Page.allCases { try shot("s5-\(page)", page) }
     }
 
@@ -186,6 +240,9 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         try shot("2d-input")
         setup.input = true
         try shot("3-providers")
+        setup.moreProviders = true
+        try shot("3-all-providers")
+        setup.moreProviders = false
         try account("3a-openrouter", .openrouter)
         try account("3b-anthropic", .anthropic)
         try account("3c-anthropic-error", .anthropic, .problem("Anthropic did not accept this API key. Check it, then try again."))
@@ -215,18 +272,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         try shot("4b-search")
         apps.search = "zzz"
         try shot("4c-none")
-        (apps.search, setup.page) = ("", .voice)
-        try shot("5-voice")
-        voice.model = .loading(0.4)
-        try shot("5b-loading")
-        voice.model = .problem("The download did not finish. Check your internet connection.")
-        try shot("5c-problem")
-        voice.model = .ready
-        try shot("5d-installed")
-        voice.refused = true
-        try shot("5e-refused")
-        voice.model = .loading(0.4)
-        try shot("5f-loading-refused")
+        apps.search = ""
         setup.page = .ready
         try shot("6-ready")
         setup.changes = true
@@ -234,7 +280,9 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         try shot("6b-change")
         settings.otherAddress = "https://very-long-name-of-a-language-model-service.internal.example-company.com/v1"
         settings.shortcut = Shortcut(key: 111, modifiers: 6912)
-        try account("7-long-error", .bedrock, .problem("AccessDeniedException: User arn:aws:sts::123456789012:assumed-role/DeveloperAccess/someone@example.com is not authorized to perform bedrock:InvokeModelWithResponseStream on resource arn:aws:bedrock:us-east-1::inference-profile/us.openai.gpt-6.1-sol because no policy allows it."))
+        let diagnostic = "AccessDeniedException: User arn:aws:sts::123456789012:assumed-role/DeveloperAccess/someone@example.com is not authorized to perform bedrock:InvokeModelWithResponseStream on resource arn:aws:bedrock:us-east-1::inference-profile/us.openai.gpt-6.1-sol because no policy allows it."
+        try account("7-long-error", .bedrock, .problem(diagnostic))
+        try draw(Welcome.errorDetails(diagnostic).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/w7-error-details")
         try account("7b-long-host", .other, .ok)
         setup.page = .ready
         try shot("7c-long-ready")
@@ -244,6 +292,29 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         try shot("7d-two-apps")
         apps.search = "Donaudampfschifffahrtsgesellschaftskapitänsmützenabzeichen"
         try shot("7e-long-search")
+        // A completed assistant setup, without registering an assistant or configuring a provider.
+        store.set(true, forKey: "hostOnly")
+        store.set(true, forKey: "hostControl")
+        let host = Settings(store: store), hostSetup = Setup(settings: host)
+        (hostSetup.screen, hostSetup.control, hostSetup.input, hostSetup.page) = (true, true, true, .apps)
+        let hostApps = Installed()
+        hostApps.load(first: [finder], forHost: true)
+        while hostApps.apps.isEmpty { RunLoop.main.run(until: Date() + 0.05) }
+        func hostShot(_ name: String) throws {
+            try draw(Welcome(setup: hostSetup, settings: host, voice: voice, hostEditors: hostApps).background(Color(nsColor: .windowBackgroundColor)), "\(folder)/w8-host-\(name)")
+        }
+        try hostShot("editors")
+        hostApps.search = "TextEdit"
+        try hostShot("search")
+        hostApps.search = ""
+        hostSetup.page = .ready
+        try hostShot("later")
+        host.access.set("com.apple.TextEdit", true)
+        hostSetup.page = .apps
+        try hostShot("allowed")
+        hostSetup.page = .ready
+        try hostShot("ready")
+        try draw(SettingsView(page: .model, setup: hostSetup, settings: host, voice: voice).fixedSize().background(Color(nsColor: .windowBackgroundColor)), "\(folder)/s-host-model")
     }
 
     /// Light and dark.

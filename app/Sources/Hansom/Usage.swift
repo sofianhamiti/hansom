@@ -16,6 +16,7 @@ struct Usage {
         }
         var id = UUID(), at: Date, took = 0.0, end = End.stopped
         var provider: String, model: String
+        var destination: String?
         var text = "", log: String?
         /// In, out, and of those in: from the cache and into it.
         var tokens = [0, 0, 0, 0], steps = 0, errors = 0, repeats = 0, sites: [String] = []
@@ -96,17 +97,34 @@ struct Usage {
         return nil
     }
 
-    func delete(_ session: Session) {
-        for log in session.tasks.compactMap(\.log) { try? FileManager.default.removeItem(at: runs.appendingPathComponent(log)) }
-        clean()
+    func deleteLogs(_ logs: Set<String>) throws {
+        // Retrying a partially removed conversation may encounter logs that are already gone.
+        guard !logs.isEmpty else { return }
+        var failure: Error?
+        for log in logs {
+            do { try FileManager.default.removeItem(at: runs.appendingPathComponent(log)) }
+            catch CocoaError.fileNoSuchFile { continue }
+            catch { failure = error }
+        }
+        try prune()
+        if let failure { throw failure }
     }
 
     /// Those whose log is gone go too.
-    func clean() {
-        guard let (kept, gone) = try? read(), gone else { return }
-        if kept.isEmpty { return _ = try? FileManager.default.removeItem(at: file) }
-        try? Data(kept.reversed().compactMap { try? JSONEncoder().encode($0) }.flatMap { $0 + [10] }).write(to: file, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    func clean() { try? prune() }
+
+    private func prune() throws {
+        let (kept, gone) = try read()
+        guard gone else { return }
+        if kept.isEmpty { return try FileManager.default.removeItem(at: file) }
+        let encoder = JSONEncoder()
+        var data = Data()
+        for task in kept.reversed() {
+            data.append(try encoder.encode(task))
+            data.append(10)
+        }
+        try data.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     /// Provider > model > dollars for a million tokens: in, out, from the cache, into it.
@@ -116,6 +134,11 @@ struct Usage {
 
 /// One conversation: its tasks, the oldest first.
 struct Session {
+    /// What to retry if the files or their index could only be partly removed.
+    struct Removal {
+        let id: UUID, logs: Set<String>
+    }
+    var removal: Removal { Removal(id: id, logs: Set(tasks.compactMap(\.log))) }
     let tasks: [Usage.Task]
     /// The last answer, when there is no log of it.
     var said: String?
@@ -138,8 +161,14 @@ extension Usage.Task {
     private static let plan = "ChatGPT plan"
 
     init(at: Date, settings: Settings) {
-        (self.at, model) = (at, settings.model)
+        (self.at, model, destination) = (at, settings.model, settings.historyDestination)
         provider = settings.plan ? Self.plan : settings.provider == .local ? settings.runner.name : settings.provider.rawValue
+    }
+
+    /// Unstamped records identify an on-device runner, but cannot prove which remote account was used.
+    func canRestore(at current: Usage.Task) -> Bool {
+        if let destination { return destination == current.destination }
+        return provider == current.provider && Settings.runners.contains { $0.name == provider }
     }
 
     /// With what the harness counted.
@@ -231,7 +260,15 @@ struct Votes: View {
 /// The window: totals, a chart, what went wrong, and every task.
 struct UsageView: View {
     final class Model: ObservableObject {
-        enum Span: String, CaseIterable { case week = "7 days", month = "30 days", all = "All" }
+        enum Span: String, CaseIterable {
+            case week = "7 days", month = "30 days", all = "All"
+
+            var start: Date? {
+                guard self != .all else { return nil }
+                let calendar = Calendar.current
+                return calendar.date(byAdding: .day, value: self == .week ? -6 : -29, to: calendar.startOfDay(for: Date()))
+            }
+        }
         enum Metric: String, CaseIterable { case tasks = "Tasks", saved = "Time saved", cost = "Cost", tokens = "Tokens" }
         @Published var tasks: [Usage.Task] = []
         @Published var span = Span.month
@@ -245,7 +282,10 @@ struct UsageView: View {
         /// `task`: with that one open.
         func load(_ task: Usage.Task? = nil) {
             tasks = usage.all()
-            if let task { (open, search) = ("all\(task.id)", "") }
+            if let task {
+                if let start = span.start, task.at < start { span = .all }
+                (open, search) = ("all\(task.id)", "")
+            }
         }
 
         func vote(_ task: Usage.Task, _ good: Bool?) {
@@ -259,11 +299,13 @@ struct UsageView: View {
     @ObservedObject var model: Model
     @ObservedObject var settings: Settings
 
+    let openLogSettings: () -> Void
+
     var body: some View { page.onChange(of: settings.keepLogs) { model.load() } }
 
     private var shown: [Usage.Task] {
-        let days = model.span == .week ? 6 : 29, from = Calendar.current.date(byAdding: .day, value: -days, to: Calendar.current.startOfDay(for: Date()))!
-        return model.span == .all ? model.tasks : model.tasks.filter { $0.at >= from }
+        guard let start = model.span.start else { return model.tasks }
+        return model.tasks.filter { $0.at >= start }
     }
 
     @ViewBuilder private var page: some View {
@@ -271,7 +313,11 @@ struct UsageView: View {
             VStack(spacing: 8) {
                 Face(mood: .waiting, size: 48)
                 Text(settings.keepLogs == 0 ? "Usage is off" : "No tasks yet").font(.headline).padding(.top, 8)
-                Text(settings.keepLogs == 0 ? "Hansom keeps no task logs. You can change that in Settings, under General." : "What Hansom does for you will show here.").foregroundStyle(Color.hint)
+                if settings.keepLogs == 0 {
+                    Button("Open Log Settings…", action: openLogSettings)
+                } else {
+                    Text("Your tasks will appear here.").foregroundStyle(Color.hint)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let tasks = shown
@@ -306,11 +352,11 @@ struct UsageView: View {
         let count = tasks.count, done = tasks.filter { $0.end == .finished }.count, wrong = tasks.filter { $0.good == false }.count, right = tasks.filter { $0.good == true }.count
         let costs = tasks.compactMap(\.cost), saved = tasks.map(\.saved).reduce(0, +)
         return HStack(spacing: 13) {
-            tile("Time saved", count == 0 ? "–" : (saved < 0 ? "~−" : "~") + Usage.time(abs(saved), rough: true), "Hansom took " + Usage.time(tasks.map(\.took).reduce(0, +), rough: true))
+            tile("Est. time saved", count == 0 ? "–" : (saved < 0 ? "~−" : "~") + Usage.time(abs(saved), rough: true), "Hansom took " + Usage.time(tasks.map(\.took).reduce(0, +), rough: true))
                 .help("A rough estimate, based on research on how people use computers: 50 seconds for each website and 3 for each step that worked, less the time Hansom took. Tasks that did not finish or that you marked wrong only take time off.")
             tile("Tasks", count.formatted(), "\(tasks.map(\.steps).reduce(0, +).formatted()) steps")
             tile("Finished", count == 0 ? "–" : "\(100 * done / count)%", right + wrong == 0 ? "No votes yet" : "\(right) good, \(wrong) bad")
-            tile("Estimated cost", costs.isEmpty ? "–" : Usage.dollars(costs.reduce(0, +)), costs.count == count || costs.isEmpty ? "From public prices" : "For \(costs.count) of \(count) tasks")
+            tile("Estimated cost", costs.isEmpty ? "–" : Usage.dollars(costs.reduce(0, +)), costs.isEmpty && count > 0 ? "No price available" : costs.count == count ? "From public prices" : "For \(costs.count) of \(count) tasks")
         }
     }
 
@@ -348,10 +394,18 @@ struct UsageView: View {
             case .tokens: "\(Usage.short(Int(v))) tokens"
             }
         }
+        func label(_ at: Date, _ value: Double) -> String {
+            if model.metric == .cost, let group = groups[at] {
+                let priced = group.compactMap(\.cost).count
+                if priced == 0 { return "No price available" }
+                if priced < group.count { return "\(say(value)) for \(priced) of \(group.count) tasks" }
+            }
+            return say(value)
+        }
         func day(_ d: Date) -> String { d.formatted(monthly ? .dateTime.month(.abbreviated).year() : .dateTime.month(.abbreviated).day()) }
         return card {
             HStack {
-                Text("\(model.metric.rawValue) per \(monthly ? "month" : "day")").fontWeight(.semibold)
+                Text("\(model.metric == .saved ? "Est. time saved" : model.metric.rawValue) per \(monthly ? "month" : "day")").fontWeight(.semibold)
                 Spacer()
                 Picker("Show", selection: $model.metric) { ForEach(Model.Metric.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
@@ -362,7 +416,7 @@ struct UsageView: View {
                         UnevenRoundedRectangle(topLeadingRadius: 3, topTrailingRadius: 3).fill(Color(red: 0.85, green: 0.47, blue: 0.06))
                             .frame(height: top > 0 && bar.value > 0 ? max(2, 89 * bar.value / top) : 0).frame(maxWidth: 24).padding(.horizontal, 1)
                             .frame(maxWidth: .infinity, minHeight: 89, maxHeight: 89, alignment: .bottom).contentShape(Rectangle())
-                            .help("\(day(bar.at)): \(say(bar.value))").accessibilityElement().accessibilityLabel("\(day(bar.at)): \(say(bar.value))")
+                            .help("\(day(bar.at)): \(label(bar.at, bar.value))").accessibilityElement().accessibilityLabel("\(day(bar.at)): \(label(bar.at, bar.value))")
                     }
                 }
                 Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)

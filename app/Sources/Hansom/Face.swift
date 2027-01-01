@@ -13,14 +13,15 @@ struct Face: View {
     @StateObject private var now = Now()
 
     private static let dark = Color(red: 0.14, green: 0.08, blue: 0.07)
-    static let amber = Gradient(colors: [Color(red: 0.97, green: 0.66, blue: 0.23), Color(red: 0.92, green: 0.54, blue: 0.12)])
+    static let amberColor = NSColor(srgbRed: 0.97, green: 0.66, blue: 0.23, alpha: 1)
+    static let amber = Gradient(colors: [Color(nsColor: amberColor), Color(red: 0.92, green: 0.54, blue: 0.12)])
 
     var body: some View {
         TimelineView(.animation(minimumInterval: now.calm && [.waiting, .asking].contains(mood) ? 1 / 8 : 1 / 30, paused: !now.shown || still || [.paused, .done, .sorry].contains(mood))) { t in
             Canvas { canvas, _ in draw(&canvas, still ? 1 : t.date.timeIntervalSinceReferenceDate) }
         }
         .frame(width: size, height: size).background(LinearGradient(gradient: Self.amber, startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: size * 0.2245)).background(Place(now: now))
-        .background { ZStack { if hears, !still { ripples.transition(.opacity) } }.animation(.easeOut(duration: 0.25), value: hears) }
+        .background { ZStack { if hears, !still { ripples.transition(.opacity) } }.animation(.easeOut(duration: 0.1), value: hears) }
         // Glad that it is done: it crouches, jumps and lands.
         .keyframeAnimator(initialValue: Hop(), trigger: now.hops) { face, hop in
             face.scaleEffect(x: 2 - hop.tall, y: hop.tall, anchor: .bottom).offset(y: -hop.up * size)
@@ -48,7 +49,7 @@ struct Face: View {
                 for n in 0..<3 {
                     let way = (t.date.timeIntervalSinceReferenceDate * 0.7 + Double(n) / 3).truncatingRemainder(dividingBy: 1), side = size * (0.96 + 0.6 * way)
                     let ring = Path(roundedRect: CGRect(x: (box.width - side) / 2, y: (box.height - side) / 2, width: side, height: side), cornerRadius: size * (0.22 + 0.2 * way))
-                    canvas.stroke(ring, with: .color(Self.amber.stops[0].color.opacity((1 - way) * (0.5 + 0.5 * loud))), lineWidth: size * (0.08 - 0.04 * way))
+                    canvas.stroke(ring, with: .color(Self.amber.stops[0].color.opacity((1 - way) * (0.7 + 0.3 * loud))), lineWidth: size * (0.11 - 0.04 * way))
                 }
             }.padding(-size * 0.35)
         }

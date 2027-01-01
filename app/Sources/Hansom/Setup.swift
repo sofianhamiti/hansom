@@ -18,9 +18,11 @@ final class Setup: ObservableObject {
     /// The pages of macOS's settings that were opened from here.
     @Published var opened: Set<String> = []
 
+    @Published var moreProviders = false
+
     /// The pages after the permissions, in their order.
     enum Page: Int, Comparable {
-        case providers, connect, apps, voice, ready
+        case providers, connect, apps, ready
         static func < (a: Page, b: Page) -> Bool { a.rawValue < b.rawValue }
     }
     @Published var page: Page
@@ -33,7 +35,7 @@ final class Setup: ObservableObject {
     private var watching: Set<AnyCancellable> = []
     init(settings: Settings = Settings()) {
         self.settings = settings
-        page = settings.works ? .apps : settings.picked ? .connect : .providers
+        page = settings.works || settings.hostOnly ? .apps : settings.picked ? .connect : .providers
         if settings.works { model = .ok }
         // What was said about one account is not true of the next, nor is a sign-in for it that still runs.
         settings.$provider.combineLatest(settings.$aws, settings.$profile, settings.$chatGPT).map { "\($0) \($1) \($2) \($3)" }.removeDuplicates().dropFirst().sink { [weak self] _ in
@@ -59,7 +61,8 @@ final class Setup: ObservableObject {
         (changes, page) = (false, .ready)
     }
 
-    var ready: Bool { allowed && model == .ok }
+    var plannerReady: Bool { model == .ok || settings.hostOnly && settings.hostControl && settings.agents }
+    var ready: Bool { allowed && plannerReady }
     /// The user has seen all of it.
     var done: Bool { ready && page == .ready }
     var allowed: Bool { screen && control && (!needsInput || input) }

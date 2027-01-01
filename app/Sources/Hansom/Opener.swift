@@ -18,9 +18,7 @@ enum Opener {
         case .folder(let url): (app, items) = (ws.urlForApplication(withBundleIdentifier: "com.apple.finder"), [url])
         case .link(let url):
             // In the browser it works in, else in the one of the settings, else in the Mac's own.
-            let chosen = UserDefaults.standard.string(forKey: "browser").flatMap { ws.urlForApplication(withBundleIdentifier: $0) }
-            let current = NSRunningApplication(processIdentifier: pid)?.bundleURL
-            app = (url.scheme?.lowercased() == "mailto" ? nil : current.map(isBrowser) == true ? current : chosen) ?? ws.urlForApplication(toOpen: url)
+            app = destination(for: url, from: pid)
             items = [url]
         }
         guard let app else { throw Refused("open_failed: no app opens this") }
@@ -42,6 +40,25 @@ enum Opener {
             }
         }
         return try start(app, items, inFront: typed == nil)
+    }
+
+    private static func destination(for url: URL, from pid: pid_t) -> URL? {
+        let ws = NSWorkspace.shared
+        if url.scheme?.lowercased() != "mailto" {
+            if let current = NSRunningApplication(processIdentifier: pid)?.bundleURL, isBrowser(current) { return current }
+            if let chosen = UserDefaults.standard.string(forKey: "browser"),
+               let app = ws.urlForApplication(withBundleIdentifier: chosen) { return app }
+        }
+        return ws.urlForApplication(toOpen: url)
+    }
+
+    /// Check the browser before handing it a selection.
+    static func allowedBrowser(for url: URL, from pid: pid_t) throws -> URL {
+        guard let app = destination(for: url, from: pid), isBrowser(app) else {
+            throw Refused("Choose a web browser in Hansom settings to open this site.")
+        }
+        try may(app)
+        return app
     }
 
     private static func may(_ app: URL) throws {

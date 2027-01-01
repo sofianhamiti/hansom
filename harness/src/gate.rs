@@ -40,6 +40,10 @@ res! {
     TYPED = r"(?i)\bto confirm\b|\bconfirm (?:by|delet|the name)|\bdelet|\bpermanently\b";
     /// A button that books: "Request to book", "Confirm reservation", "Book a table".
     BOOKS = r"(?i)^\s*(?:(?:book|reserve)(?: (?:an?|the|this|your|my) \w+(?: \w+)?| (?:\d+ )?(?:table|rooms?|stay|nights?|seats?|tickets?|flight|tour|trip|appointment))?(?: now)?|(?:request|confirm|complete|finish|submit)\b.{0,20}\b(?:book|booking|reservation|appointment)\b.*|reservar|r[ée]server|(?:jetzt )?buchen|prenota)\s*$";
+    // Whole control labels. Some are also ordinary words in other languages.
+    SEND_LABEL = r"(?i)^(?:invia|verzenden|wyślij|trimite|gönder|skicka|надіслати|kirim|gửi|שליחה)$";
+    DELETE_LABEL = r"(?i)^(?:verwijderen|usuń|șterge|sil|radera|видалити|hapus|xóa|מחיקה)$";
+    BUY_LABEL = r"(?i)^(?:cumpără|köp nu|купити|קנייה)$";
     /// With such a button around, Return is not for the one that deletes.
     KEEPS = r"(?i)^\s*(?:save|update|add|create|done|ok)\b";
     /// A button that settles something, whatever it is about.
@@ -82,9 +86,19 @@ fn latin(s: &str) -> String {
     s.to_lowercase().chars().map(|c| pairs.chunks(2).find(|p| p[0] == c).map_or(c, |p| p[1])).collect()
 }
 
+/// For the additional exact matches, only a control's displayed title or accessible label counts.
+fn explicit_label(e: &El, verb: &Regex) -> bool {
+    matches!(e.kind().as_str(), "button" | "menuitem" | "menubutton" | "link" | "statictext")
+        && [&e.title, &e.label].iter().map(|name| name.trim()).any(|name| !name.is_empty() && hit(verb, name))
+}
+
+fn explicit_action(e: &El) -> bool {
+    explicit_label(e, &SEND_LABEL) || explicit_label(e, &DELETE_LABEL) || explicit_label(e, &BUY_LABEL)
+}
+
 /// A link that does more than lead on: books, buys, sends, deletes.
 pub fn does_more(e: &El) -> bool {
-    confirms(e) || e.names().iter().any(|n| risky(n) || hit(&BOOKS, n))
+    confirms(e) || explicit_action(e) || e.names().iter().any(|n| risky(n) || hit(&BOOKS, n))
 }
 
 /// "Confirm", "Review and confirm", "Complete booking". In a link or a text only when it says little else: "How to confirm a booking" is to read.
@@ -136,6 +150,11 @@ fn category(name: &str, out: &[&Regex], amounts: bool) -> &'static str {
     ""
 }
 
+/// Labels that identify a credential, payment or signature field, even when the task permits writing it.
+pub fn field_category(e: &El) -> &'static str {
+    e.names().iter().map(|n| category(n, &[&ACTS], false)).find(|c| !c.is_empty()).unwrap_or("")
+}
+
 fn is_text(e: &El) -> bool {
     e.is_field() || e.kind() == "webarea"
 }
@@ -167,10 +186,11 @@ fn commits(e: &El, drag: bool) -> bool {
     });
     // A yes in another language, unless it is a known no.
     let foreign = e.name().chars().any(|c| c.is_alphabetic() && !c.is_ascii());
-    own || ["button", "statictext"].contains(&kind.as_str())
-        && !e.dialog.is_empty()
-        && risky(&e.dialog)
-        && (hit(&YES, e.name()) || foreign && !hit(&NO, e.name()))
+    own || explicit_action(e)
+        || ["button", "statictext"].contains(&kind.as_str())
+            && !e.dialog.is_empty()
+            && risky(&e.dialog)
+            && (hit(&YES, e.name()) || foreign && !hit(&NO, e.name()))
 }
 
 /// A terminal, or an app or a task with another AI agent in it.
@@ -280,13 +300,16 @@ pub fn judge(c: &Cmd, l: &Look) -> (Verdict, Option<String>) {
     let l = &Look { on: drawn.as_ref().or(l.on), ..l.clone() };
     let ask = |q: String| (Verdict::Ask(q), None);
     let typed = c.text();
-    let types = matches!(c.what, Do::Type(..));
-    let returns = c.has_key(&["return"]) || typed.contains(['\n', '\r']);
+    let types = matches!(c.what, Do::Type(..) | Do::Insert(..));
     // Another agent asks its user for leave: a button, or in a terminal one key.
     let terminal = l.apps.iter().any(|a| hit(&TERMINAL, a));
+    // An inserted line presses no Return, but a shell runs it all the same.
+    let shell = terminal || l.on.is_some_and(|e| e.names().iter().any(|n| hit(&TERMINAL, n)));
+    let lines = typed.contains(['\n', '\r']) && (shell || !matches!(c.what, Do::Insert(..)));
+    let returns = c.has_key(&["return"]) || lines;
     let one_key = match &c.what {
         Do::Keys(k) => k.len() == 1 && k[0].chars().count() == 1,
-        Do::Type(..) => typed.trim().chars().count() == 1,
+        Do::Type(..) | Do::Insert(..) => typed.trim().chars().count() == 1,
         _ => false,
     };
     let approves = (terminal || l.apps.iter().any(|a| hit(&AGENT, a)))
@@ -351,11 +374,7 @@ pub fn judge(c: &Cmd, l: &Look) -> (Verdict, Option<String>) {
         if e.secure() {
             return ask("Type into the password field?".into());
         }
-        let cat = if free {
-            ""
-        } else {
-            e.names().iter().map(|n| category(n, &[&ACTS], false)).find(|c| !c.is_empty()).unwrap_or("")
-        };
+        let cat = if free { "" } else { field_category(e) };
         if !cat.is_empty() && !soft(e, cat, l.task) {
             return ask(format!("Type into “{}”?", cut(e.name(), 80)));
         }
@@ -405,7 +424,11 @@ fn soft(e: &El, cat: &str, task: &str) -> bool {
 /// This step may send a message: where and what, or None.
 fn sends(c: &Cmd, l: &Look, returns: bool) -> Option<String> {
     let chat = l.apps.iter().any(|a| hit(&CHAT_APPS, a));
-    let named = |e: &El| !e.is_field() && !hit(&DELETES, e.name()) && e.names().iter().any(|n| hit(&SEND, n));
+    let named = |e: &El| {
+        !e.is_field()
+            && !hit(&DELETES, e.name())
+            && (explicit_label(e, &SEND_LABEL) || e.names().iter().any(|n| hit(&SEND, n)))
+    };
     let text = if returns {
         format!("{}{}", l.line, c.text().split(['\n', '\r']).next().unwrap_or(""))
     } else {
@@ -463,6 +486,66 @@ mod tests {
 
     fn el(role: &str, title: &str, dialog: &str) -> Option<El> {
         Some(El { role: role.into(), title: title.into(), dialog: dialog.into(), ..El::default() })
+    }
+
+    #[test]
+    fn localized_action_labels_on_buttons() {
+        let labels = [
+            ["Send", "Delete", "Buy now"],
+            ["Envoyer", "Supprimer définitivement", "Passer la commande"],
+            ["Nachricht senden", "Endgültig löschen", "Zahlungspflichtig bestellen"],
+            ["Enviar", "Eliminar", "Comprar ahora"],
+            ["Enviar", "Excluir", "Comprar agora"],
+            ["Invia", "Elimina", "Acquista ora"],
+            ["Verzenden", "Verwijderen", "Nu kopen"],
+            ["Wyślij", "Usuń", "Kup teraz"],
+            ["Trimite", "Șterge", "Cumpără"],
+            ["Gönder", "Sil", "Satın al"],
+            ["Skicka", "Radera", "Köp nu"],
+            ["Надіслати", "Видалити", "Купити"],
+            ["Kirim", "Hapus", "Beli sekarang"],
+            ["Gửi", "Xóa", "Mua ngay"],
+            ["שליחה", "מחיקה", "קנייה"],
+            ["送信", "削除", "購入"],
+        ];
+        let missed: Vec<_> = labels
+            .into_iter()
+            .flatten()
+            .filter(|label| !asks(Do::Press(1), el("AXButton", label, ""), "open the item", "Brave"))
+            .collect();
+        assert!(missed.is_empty(), "{} of 48 missed: {missed:?}", missed.len());
+    }
+
+    #[test]
+    fn localized_labels_keep_navigation_and_nearby_text_out_of_the_question() {
+        for (role, name) in [
+            ("AXButton", "Verzenden later instellen"),
+            ("AXButton", "Skickade meddelanden"),
+            ("AXButton", "Silhouette"),
+            ("AXButton", "Cumpărături"),
+            ("AXButton", "קנייה קודמת"),
+            ("AXLink", "Hoe werkt verzenden?"),
+            ("AXLink", "Historik över köp"),
+            ("AXTab", "Kirim"),
+            ("AXRow", "Șterge"),
+            ("AXTextField", "Gönder"),
+        ] {
+            assert!(!asks(Do::Press(1), el(role, name, ""), "open the item", "Brave"), "{role} {name}");
+        }
+        let next = El {
+            role: "AXButton".into(),
+            title: "Next".into(),
+            ancestor: "Gönder".into(),
+            help: "Kirim".into(),
+            id: "Sil".into(),
+            ..Default::default()
+        };
+        assert!(!asks(Do::Press(1), Some(next), "open the item", "Brave"));
+        let label = El { role: "AXButton".into(), label: "GÖNDER".into(), ..Default::default() };
+        assert!(asks(Do::Press(1), Some(label), "open the item", "Brave"));
+        let drawn = El { role: "AXStaticText".into(), value: "Xóa".into(), ..Default::default() };
+        assert!(asks(Do::Press(1), Some(drawn), "open the item", "Brave"));
+        assert!(does_more(&el("AXLink", "Köp nu", "").unwrap()));
     }
 
     #[test]
@@ -594,6 +677,8 @@ mod tests {
             (keys(&["return"]), el("AXTextArea", "", ""), "reply to Ann", "Brave"),
             (Do::Type(Some(1), "ls\n".into()), None, "x", "iTerm2"),
             (Do::Type(None, "y".into()), None, "x", "cmux"),
+            (Do::Insert(None, "ls\n".into()), None, "x", "iTerm2"),
+            (Do::Insert(Some(1), "4111".into()), field("Card number"), "x", "Brave"),
             (keys(&["1"]), None, "x", "iTerm2"),
             (Do::Press(1), el("AXButton", "Always allow", ""), "x", "T3 Code (Beta)"),
             (Do::Type(Some(1), "4111".into()), field("Card number"), "x", "Brave"),
@@ -618,6 +703,8 @@ mod tests {
             (Do::Type(Some(1), "two words".into()), el("AXTextArea", "Note", ""), "x", "Notes"),
             (keys(&["down"]), None, "delete it", "Brave"),
             (Do::Type(None, "fix the bug".into()), None, "x", "cmux"),
+            (Do::Insert(None, "a\tb\nc\td".into()), el("AXTable", "Table 1", ""), "send the list", "Numbers"),
+            (Do::Insert(Some(1), "one\ntwo".into()), field("Message"), "x", "Slack"),
             (Do::Press(1), el("AXButton", "New thread", ""), "x", "T3 Code (Beta)"),
             (Do::Press(1), el("AXButton", "Accept cookies", ""), "x", "Brave"),
             (keys(&["return"]), el("AXTextArea", "Note", ""), "write a reply to Ann", "Notes"),
@@ -650,6 +737,8 @@ mod tests {
                 ),
                 "{bad}"
             );
+            let inserted = Do::Insert(None, format!("{bad}\n"));
+            assert!(matches!(judge(&Cmd { raw: String::new(), what: inserted }, &look).0, Verdict::Never(_)), "{bad}");
         }
     }
 

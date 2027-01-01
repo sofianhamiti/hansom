@@ -19,6 +19,8 @@ use crate::screen::{El, Frame, List, ListMessage, clean, jpeg_size};
 #[serde(default)]
 pub struct State {
     pub app: String,
+    /// First frame number of this capture target, when sent by the desktop.
+    pub first_seq: Option<i64>,
     /// The last step done when this was read.
     pub after: u64,
     pub held: Vec<String>,
@@ -119,7 +121,7 @@ impl App {
             self.changes.set(self.changes.get() + 1);
             self.changed_at.set(captured);
         }
-        *newest = Some(Rc::new(Frame { seq, jpeg, w, h, open: Default::default() }));
+        *newest = Some(Rc::new(Frame { seq, captured, jpeg, w, h, open: Default::default() }));
         self.bell.send_replace(());
     }
 
@@ -129,6 +131,7 @@ impl App {
             *list = Some(Rc::new(m.list()));
         } else if let Some(l) = list.as_mut().filter(|l| l.table == m.table && (l.w, l.h) == m.frame) {
             let l = Rc::make_mut(l);
+            l.pointed = m.pointed;
             l.frame_seq = l.frame_seq.max(m.frame_seq);
             l.read = Instant::now();
         }
@@ -136,7 +139,13 @@ impl App {
     }
 
     pub fn state(&self, s: State) {
-        *self.state.borrow_mut() = s;
+        // The desktop announces a new target before sending its first frame and control list.
+        let mut current = self.state.borrow_mut();
+        if current.app != s.app || current.first_seq != s.first_seq {
+            self.newest.take();
+            self.list.take();
+        }
+        *current = s;
         self.bell.send_replace(());
     }
 
@@ -183,6 +192,11 @@ impl App {
         got
     }
 
+    #[cfg(test)]
+    pub fn is_waiting(&self, id: u64) -> bool {
+        self.waiting.borrow().contains_key(&id)
+    }
+
     /// How long this task has waited for answers.
     pub fn asked(&self) -> Duration {
         self.asked.get() + self.asking.get().map_or(Duration::ZERO, |t| t.elapsed())
@@ -219,7 +233,7 @@ impl App {
         list: Option<&List>,
         at: Option<(i64, i64)>,
         confirmed: bool,
-    ) -> Result<(f64, Option<String>), String> {
+    ) -> Result<(f64, Option<String>), (String, Option<f64>)> {
         let id = self.next_id();
         self.last_run.set(id);
         let mut m = match &c.what {
@@ -227,6 +241,13 @@ impl App {
             Do::Focus(n) => json!({"do": "focus", "n": n}),
             Do::Type(Some(n), t) => json!({"do": "type", "n": n, "text": t}),
             Do::Type(None, t) => json!({"do": "type", "text": t}),
+            Do::Insert(n, t) => {
+                let mut m = json!({"do": "insert", "text": t});
+                if let Some(n) = n {
+                    m["n"] = (*n).into();
+                }
+                m
+            }
             Do::Click { x, y, button, count } => {
                 json!({"do": "click", "x": x, "y": y, "button": button, "count": count})
             }
@@ -237,7 +258,7 @@ impl App {
             Do::Hold(k, b) => json!({"do": "hold", "key": k, "button": b}),
             Do::Release(k, b) => json!({"do": "release", "key": k, "button": b}),
             Do::Open(t) => json!({"do": "open", "text": t}),
-            _ => return Err("not a step for the app".into()),
+            _ => return Err(("not a step for the app".into(), None)),
         };
         // The mouse goes down where the gate looked, wherever the pointer is by now.
         if let (Do::Hold(k, _), Some((x, y))) = (&c.what, at)
@@ -265,11 +286,11 @@ impl App {
         }
         // macOS may ask the user before it opens a folder.
         let most = if matches!(c.what, Do::Open(_)) { 80 } else { 30 };
-        let r = self.request(id, Some(most), m).await.ok_or("no answer from the app")?;
+        let r = self.request(id, Some(most), m).await.ok_or_else(|| ("no answer from the app".to_string(), None))?;
         if r["ok"] == true {
             Ok((r["at"].as_f64().unwrap_or(0.0), r["app"].as_str().map(Into::into)))
         } else {
-            Err(r["error"].as_str().unwrap_or("it did not say why").into())
+            Err((r["error"].as_str().unwrap_or("it did not say why").into(), r["at"].as_f64()))
         }
     }
 
@@ -481,8 +502,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_target_change_discards_its_predecessors_screen() {
+        let app = App::new();
+        let target = |first_seq| State { app: "Editor".into(), first_seq: Some(first_seq), ..Default::default() };
+        app.state(target(1));
+        app.newest.replace(Some(Rc::new(Frame {
+            seq: 1,
+            captured: 0.0,
+            w: 10,
+            h: 10,
+            jpeg: vec![],
+            open: Default::default(),
+        })));
+        app.elements(serde_json::from_value(json!({"table":"t1", "frame_seq":1, "frame":[10,10]})).unwrap());
+        app.state(target(1));
+        assert!(app.newest().is_some() && app.list.borrow().is_some());
+        app.state(target(2));
+        assert!(app.newest().is_none() && app.list.borrow().is_none());
+    }
+
+    #[test]
     fn a_task_is_a_trace_without_what_was_typed() {
-        let dir = std::env::temp_dir().join(format!("hansom-log-{}", now()));
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("logs");
         let app = App::new();
         app.model.replace(("openai", "gpt".into()));
         app.open_log(Some(&dir), true);
@@ -527,7 +569,6 @@ mod tests {
         assert!(!logged(Some(&*dir), false)); // its log was deleted
         assert!(!logged(None, true) && !logged(Some(&*dir), false)); // turned on halfway
         assert!(logged(Some(&*dir), true));
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(!text.contains("secret"));
         let all: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let spans: Vec<&Value> = all.iter().map(|v| &v["resourceSpans"][0]["scopeSpans"][0]["spans"][0]).collect();

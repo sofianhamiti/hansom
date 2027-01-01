@@ -4,7 +4,7 @@ import SwiftUI
 /// The settings, a page at a time. What is changed counts at once; there is nothing to save.
 struct SettingsView: View {
     enum Page: String, CaseIterable {
-        case general = "General", apps = "Apps", model = "AI", voice = "Voice", assistants = "Assistants"
+        case general = "General", apps = "Apps", model = "AI", voice = "Voice", assistants = "Assistants", experimental = "Experimental"
         var sign: String {
             switch self {
             case .general: return "gearshape"
@@ -12,6 +12,7 @@ struct SettingsView: View {
             case .model: return "sparkles"
             case .voice: return "mic"
             case .assistants: return "point.3.connected.trianglepath.dotted"
+            case .experimental: return "flask"
             }
         }
     }
@@ -35,6 +36,7 @@ struct SettingsView: View {
             case .model: model
             case .voice: speech
             case .assistants: assistants
+            case .experimental: experimental
             }
         }
         .formStyle(.grouped).scrollBounceBehavior(.basedOnSize).frame(width: short ? 480 : 540).frame(maxHeight: (NSScreen.main?.visibleFrame.height ?? 800) - 110)
@@ -44,7 +46,12 @@ struct SettingsView: View {
 
     /// In the first start it is one short list.
     @ViewBuilder private var model: some View {
-        let provider = Picker("Provider", selection: $settings.provider) { ForEach(Settings.Provider.allCases, id: \.self) { Text($0.rawValue) } }
+        let provider = Picker("Provider", selection: Binding {
+            settings.picked && !settings.hostOnly ? settings.provider : nil
+        } set: { if let value = $0 { settings.pick(value) } }) {
+            if !settings.picked || settings.hostOnly { Text("Choose a provider…").tag(nil as Settings.Provider?) }
+            ForEach(Settings.Provider.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+        }
         let choice = LabeledContent("Model") { ModelPicker(setup: setup, settings: settings, list: list) }
         if short {
             Section {  // the provider was chosen on the page before, and a problem stands at the top of this one
@@ -54,26 +61,38 @@ struct SettingsView: View {
             }
         } else {
             Section("Account") {
+                if settings.hostOnly {
+                    Text("Claude Code or Codex uses its own account to edit selected text. Choose a provider here to ask for other tasks in Hansom.")
+                }
                 provider
-                signIn
-                connection
+                if settings.picked, !settings.hostOnly, [.other, .azure].contains(settings.provider), !settings.address.isEmpty {
+                    LabeledContent("Destination", value: settings.guideProvider)
+                }
+                if settings.picked, !settings.hostOnly {
+                    signIn
+                    connection
+                }
             }
-            Section("Model") {
-                choice
-                if settings.thinks { Picker(selection: $settings.thinking) { ForEach(Settings.levels.indices, id: \.self) { Text(Settings.levels[$0].1) } } label: {
-                    Text("Thinking")
-                    Text(settings.plan ? "Higher is slower and uses more of your plan." : "Higher is slower and usually costs more.")
-                } }
+            if settings.picked, !settings.hostOnly {
+                Section("Model") {
+                    choice
+                    if settings.thinks { Picker(selection: $settings.thinking) { ForEach(Settings.levels.indices, id: \.self) { Text(Settings.levels[$0].1) } } label: {
+                        Text("Thinking")
+                        Text(settings.plan ? "Higher is slower and uses more of your plan." : "Higher is slower and usually costs more.")
+                    } }
+                }
             }
-            Section("AI websites") {
-                LabeledContent {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Settings.lookups, id: \.0) { id, name in
-                            Toggle(name, isOn: Binding { settings.sites.contains(id) } set: { settings.sites = settings.sites.filter { $0 != id } + ($0 ? [id] : []) }).toggleStyle(.checkbox)
-                        }
-                    }.fixedSize()
-                } label: {
-                    Text("For research, Hansom may open these sites in your browser and ask them about your task.")
+            if !settings.hostOnly {
+                Section("AI websites") {
+                    LabeledContent {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Settings.lookups, id: \.0) { id, name in
+                                Toggle(name, isOn: Binding { settings.sites.contains(id) } set: { settings.sites = settings.sites.filter { $0 != id } + ($0 ? [id] : []) }).toggleStyle(.checkbox)
+                            }
+                        }.fixedSize()
+                    } label: {
+                        Text("For research, Hansom may open these sites in your browser and ask them about your task.")
+                    }
                 }
             }
         }
@@ -188,7 +207,8 @@ struct SettingsView: View {
     // MARK: how it behaves
 
     @ViewBuilder private var general: some View {
-        Section("Opening") {
+
+        Section {
             LabeledContent(Self.opens) { Recorder(settings: settings, name: Self.opens, keys: $settings.shortcut) }
             Toggle("Open at login", isOn: $settings.atLogin)
             Picker("Appearance", selection: $settings.look) {
@@ -196,25 +216,14 @@ struct SettingsView: View {
                 Text("Light").tag("light")
                 Text("Dark").tag("dark")
             }
-        }
-        Section("During a task") {
-            if Behind.works {
-                Toggle(isOn: $settings.behind) {
-                    HStack(spacing: 6) {
-                        Text("Work in the background")
-                        Text("Experimental").font(.caption).foregroundStyle(Color.hint).padding(.horizontal, 6).padding(.vertical, 1).background(Capsule().fill(Color.primary.opacity(0.08)))
-                    }
-                    Text("Keep using your Mac while Hansom works behind your windows. It pauses only when you go to the app it is using. Press Esc twice to stop it.\nSome websites don’t work this way yet. If a task gets stuck, turn this off and try again.")
-                }
-            }
             Picker(selection: $settings.browser) {
                 let own = Settings.ownBrowser?.deletingPathExtension().lastPathComponent
-                Text("Default" + (own.map { " (\($0))" } ?? "")).tag("")
+                Text("Same as this Mac" + (own.map { " (\($0))" } ?? "")).tag("")
                 Divider()
                 ForEach(Settings.browsers(), id: \.id) { Text($0.name) }
             } label: {
-                Text("Browser")
-                Text("Used for web tasks when no browser is in front.")
+                Text("Browser for web tasks")
+                Text("Used when the task isn’t already in a browser.")
             }
         }
         Section {
@@ -238,16 +247,31 @@ struct SettingsView: View {
             LabeledContent("Task logs folder") { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Harness.logs.appendingPathComponent("runs")]) } }
         }
         Section {
-            if let on = app.updates.on { Toggle("Look for a new version once a day", isOn: Binding { app.updates.on ?? on } set: { app.updates.on = $0 }) }
+            let delegate = NSApp.delegate as? App
+            if let on = delegate?.updates.on { Toggle("Look for a new version once a day", isOn: Binding { delegate?.updates.on ?? on } set: { delegate?.updates.on = $0 }) }
             LabeledContent {
-                Button("Check for Updates…") { app.showUpdates() }
+                Button("Check for Updates…") { delegate?.showUpdates() }
             } label: {
                 HStack(spacing: 8) {
                     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 32, height: 32).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Version \(App.number)")
-                        Text(app.updates.on == nil ? "Opens the page with the newest version." : "A new one installs with one click.").font(.callout).foregroundStyle(.secondary)
+                        Text(delegate?.updates.on == nil ? "Opens the page with the newest version." : "A new one installs with one click.").font(.callout).foregroundStyle(.secondary)
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var experimental: some View {
+        Section {
+            GuideLibrary(guides: settings.guides)
+        } header: { Text("Task guides") } footer: { Text("Enabled guides appear in the task bar’s book menu.") }
+        if Behind.works {
+            Section {
+                Toggle(isOn: $settings.behind) {
+                    Text("Work in the background")
+                    Text("Keep using your Mac while Hansom works. It pauses when you switch to its app. Press Esc twice to stop. Some websites need Hansom in front.")
                 }
             }
         }
@@ -258,11 +282,18 @@ struct SettingsView: View {
     private var assistants: some View {
         Section {
             Toggle(isOn: $settings.agents) {
-                Text("Let other assistants give Hansom tasks")
-                Text(!settings.agents || settings.told.isEmpty ? "When on, Hansom adds itself to Claude Code and Codex, if they are on this Mac." : "Added to \(settings.told.formatted()). Start a new session there to use it.")
+                Text("Connect local assistants")
+                Text(!settings.agents || settings.told.isEmpty ? "Available in Claude Code and Codex when installed." : "Connected to \(settings.told.formatted()).")
             }
             if settings.agents {
-                LabeledContent("Any other assistant that uses MCP") {
+                Toggle(isOn: $settings.hostControl) {
+                    Text("Let my assistant work in a document")
+                    Text(settings.hostControl ? "Your assistant uses its own account. Open a new session to use it." : "Use your assistant’s account to edit selected text.")
+                }
+                if settings.hostControl {
+                    Text("Approve a document to share its text. Click or type in the editor to take over.")
+                }
+                LabeledContent("Other assistants") {
                     Button(now.copied ? "Copied" : "Copy MCP Settings") {
                         NSPasteboard.general.clearContents()
                         now.copied = NSPasteboard.general.setString(Agents.forOthers, forType: .string)

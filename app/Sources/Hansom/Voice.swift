@@ -184,7 +184,10 @@ class Voice: ObservableObject {
         func add(_ b: AVAudioPCMBuffer) -> Float {
             guard let from = b.floatChannelData?[0], b.frameLength > 0 else { return 0 }
             let new = Array(UnsafeBufferPointer(start: from, count: Int(b.frameLength)))
-            lock.withLock { (all, rate) = (all + new, b.format.sampleRate) }
+            lock.withLock {
+                all.append(contentsOf: new)
+                rate = b.format.sampleRate
+            }
             let power = new.reduce(0) { $0 + $1 * $1 } / Float(new.count)
             return max(0, min(1, (10 * log10(power + 1e-9) + 50) / 40))  // from a quiet room to a loud voice
         }

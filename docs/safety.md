@@ -40,7 +40,9 @@ Also good to know:
 - Hansom never sends video.
 - Finder is on from the start, but what its windows show stays on your Mac until Hansom opens Finder or a folder for your task.
 - If you turn on an AI site such as Google AI Mode, Hansom types questions there too.
-- If another agent gave the task, it gets the answer.
+- If another agent gave Hansom a task, it gets the answer.
+- With **Let my assistant work in a document** enabled, approving a matching code shares the text and selection of that one document with your assistant. Its provider and account rules apply. Click or type in the approved editor to end access, or press Esc twice anywhere. The session also ends on disconnection or after ten minutes. A changed document or selection invalidates the approved observation.
+- Point previews a crop from one allowed app on your Mac. **Ask** sends the preview and your question to your configured provider. If you ask for information that needs the web, Hansom can start a browser task with your question and a description of the selected item. The browser task can read the source page and search public listings under your usual app and AI website permissions. The destination menu remembers the last recipient you chose. With ChatGPT, Claude or Google AI Mode selected, **Open chat** uses this Mac’s clipboard to put the picture and your typed or spoken question in that site’s message box in an allowed browser. The clipboard is overwritten during this handoff. Review the draft there and press Return to send. The browser must expose an editable message box and accept image pastes. Signed-in compatibility can vary by site and browser. **Search with Google Lens** uploads the image to Google when clicked. **Copy Image** puts the same picture on this Mac’s clipboard for use elsewhere. For an editable item, **Edit text** sends the field text to your provider and shows a replacement for review. **Search for text** sends the visible search terms to Google. Hansom drops its in-memory preview when you remove the selection. A copy you put on the clipboard stays there until replaced.
 
 ## Your API key
 
