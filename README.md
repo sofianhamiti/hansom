@@ -6,7 +6,11 @@
 
 <p><img src="assets/features.svg" width="100%" alt="Ask it yourself: type it, or hold a key and say it, and your voice stays on your Mac. Or let your agents ask: Claude Code and Codex can use it with no setup, and only you can say yes when it asks to send or delete. It reads the pages for you: it opens each one, compares them and shows the exact words its answer rests on. You choose which apps it can use: it's built to ask before it deletes, sends or pays, and it pauses when you move the mouse."></p>
 
+Hansom operates the Mac apps you allow. Ask in its task bar using your chosen model, or let Claude Code or Codex plan a document edit and use Hansom to carry it out.
+
 **This is an early version.** Hansom can miss a button that buys, sends or deletes. Watch it, and don't use it where a mistake would hurt.
+
+[See tested workflows and known limits](workflows/README.md)
 
 ## Try asking
 
@@ -14,15 +18,15 @@
 
 > Book a table for 4 on Friday, and put it in my calendar
 
-A simple question takes about 5 seconds. Research takes half a minute to four minutes; say "quick look" or "dig deep" to change that. When it compares things, the answer quotes the words it went by, each checked against the page, usually with a link. Hansom uses your mouse and keyboard; move the mouse and it pauses. To go on working while it does, turn on **Work in the background** in the settings. It is experimental: a few websites do not work this way yet.
+A simple question takes about 5 seconds. Research takes half a minute to four minutes; say "quick look" or "dig deep" to change that. When it compares things, the answer quotes the words it went by, each checked against the page, usually with a link. Hansom uses your mouse and keyboard; move the mouse and it pauses. To go on working while it does, turn on **Work in the background** in **Settings → Experimental**. It is experimental: a few websites do not work this way yet.
 
 ## Install
 
 1. [Download Hansom](https://github.com/sofianhamiti/hansom/releases/latest/download/Hansom.dmg), open the file and drag Hansom into Applications.
 2. Open it. macOS says it was downloaded from the internet and that Apple checked it for malicious software. Press **Open**.
 3. Allow **Accessibility**, so Hansom can read what is in an app and click and type for you, and **Screen Recording**, so it can see the app. Hansom opens the two lists one after the other, and you drag its icon into each. It restarts once.
-4. Choose your AI provider and connect your own account: Amazon Bedrock, Anthropic, Google Gemini, Microsoft Azure, OpenAI (also with a ChatGPT plan), OpenRouter, or a gateway such as LiteLLM. Or use a model on your Mac, with Ollama or LM Studio: then the AI runs on your Mac, but small models make more mistakes. Gemini, Azure, LM Studio and gateways are new, and we have not tried them with a real account or model yet: [tell us](https://github.com/sofianhamiti/hansom/issues/new/choose) how it goes. A simple task costs about 1 US cent with the model we test on, a search through many pages 15 to 30.
-5. Turn on your browser, or any other app it may use. Then start your first task.
+4. Choose where to plan the task. To ask in Claude Code or Codex and use its existing account for a supported text document, choose **Claude Code or Codex**. To ask Hansom directly, connect your own provider. The options include Amazon Bedrock, Anthropic, Google Gemini, Microsoft Azure, OpenAI (also with a ChatGPT plan), OpenRouter, or a gateway such as LiteLLM. Or use a model on your Mac, with Ollama or LM Studio: then the AI runs on your Mac, but small models make more mistakes. Gemini, Azure, LM Studio and gateways are new, and we have not tried them with a real account or model yet: [tell us](https://github.com/sofianhamiti/hansom/issues/new/choose) how it goes. A simple task costs about 1 US cent with the model we test on, a search through many pages 15 to 30.
+5. Turn on your browser or the apps you want Hansom to use. If you picked Claude Code or Codex as your planner, allow your text editor and start a new session in that assistant.
 
 There is no Hansom account and no telemetry.
 
@@ -35,24 +39,32 @@ For LiteLLM or any other gateway that speaks OpenAI's chat format, choose **Othe
 
 ## Use
 
+This branch includes features in the local 0.1.30 build.
+
 <table>
 <tr><td><b>Start</b></td><td><kbd>⌥</kbd> <kbd>Space</kbd>, or click the bow tie in the menu bar</td></tr>
-<tr><td><b>Talk</b></td><td>Hold the right <kbd>⌥</kbd> key. Download Voice input in the settings first</td></tr>
+<tr><td><b>Talk</b></td><td>Click the microphone to set up voice. Then hold the right <kbd>⌥</kbd> key to speak</td></tr>
+<tr><td><b>Correct a task</b></td><td>Hold the talk key while Hansom works, say the change and let go. The bar shows your words for 2 seconds, then Hansom goes on with them. Keep the pointer on the bar to take longer. Type to edit them, press Return to send them at once, or press Esc to keep the task paused.</td></tr>
+<tr><td><b>Point</b></td><td>Click the crosshair, drag around what you want to ask about, and release. Click the preview to adjust it. Type or speak your question. Choose Hansom, ChatGPT, Claude or Google AI Mode beside the preview. For a web chat, Hansom tries to fill the message box. Check the picture and question there, then press Return to send. If the site cannot accept the handoff, use Copy Image to paste it yourself. Hansom can answer from the picture or look things up in your browser. The same menu offers Google Lens and Copy Image.</td></tr>
 <tr><td><b>Pause</b></td><td>Move the mouse, click or type. When it works behind your windows: go to its app</td></tr>
 <tr><td><b>Stop</b></td><td>Press <kbd>Esc</kbd> twice</td></tr>
 <tr><td><b>Usage</b></td><td>Right-click the bow tie: time saved, tasks, cost and what went wrong. Under each answer you can say if it was good</td></tr>
 </table>
 
-**From your AI assistant:** open Hansom once and it adds itself to Claude Code and Codex. Any other assistant that uses MCP can be connected too. Then ask in a new session:
+**Delegate a Mac task.** With **Connect local assistants** enabled, open a new Claude Code or Codex session and ask:
 
 > Use Hansom to compare the three flats in my open tabs. Which one is best for working from home?
 
-Your assistant gets back what Hansom found. When Hansom asks to delete, send or pay, only you can say yes, on your screen.
+In this mode Hansom uses its configured provider and your assistant gets back what Hansom found. When Hansom asks to delete, send or pay, only you can say yes, on your screen.
+
+**Task guides.** In **Settings → Experimental**, search the app and workflow guides. Click a name to read its instructions and turn on the guides you want in the bar. Use **+** to import your own Markdown file (up to 8 KiB). In the bar, open the book to attach one app guide and one workflow guide. You can see the receiving provider and remove either guide before sending. Guides apply to the task you type or speak and its corrections. Choose again for the next task.
+
+**Use your assistant’s own planner.** Under **Settings → Assistants**, turn on **Let my assistant work in a document** and allow your editor under **Apps**. Select a passage in TextEdit and ask in a new Claude Code or Codex session, “Use Hansom to shorten this selection.” Match the code in the two apps before approving. Your assistant can read the approved document and edit its selection. This works in small native text documents, including unsaved TextEdit windows. The limit is 12,000 UTF-16 units. Use your assistant as usual during the session. Click or type in the approved editor to take back control, or press Esc twice anywhere.
 
 <details>
 <summary>Turn this off, or connect another assistant</summary>
 
-Both are in the settings, under **Assistants**. Turn off **Let other assistants give Hansom tasks**, or press **Copy MCP Settings** and paste them into another assistant that uses MCP.
+Both are in the settings, under **Assistants**. Turn off **Connect local assistants** to disconnect. For another MCP client, choose **Copy MCP Settings** and enter the command and arguments in that client’s configuration. OpenCode has not been verified with Hansom.
 
 </details>
 
@@ -70,7 +82,7 @@ Both are in the settings, under **Assistants**. Turn off **Let other assistants 
 <details>
 <summary>Remove Hansom</summary>
 
-In its settings, turn off **Let other assistants give Hansom tasks** and remove the voice input under **Voice**. Then move Hansom to the Trash and delete `~/Library/Logs/Hansom`. In Keychain Access, delete the entries that start with "Hansom".
+In its settings, turn off **Connect local assistants** and remove the voice input under **Voice**. Then move Hansom to the Trash and delete `~/Library/Logs/Hansom`. In Keychain Access, delete the entries that start with "Hansom".
 
 </details>
 

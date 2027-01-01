@@ -11,6 +11,8 @@ pub enum Do {
     Press(i64),
     /// Into a field, or where the keyboard is.
     Type(Option<i64>, String),
+    /// All at once at the cursor or in place of the selection, which that control has.
+    Insert(Option<i64>, String),
     Focus(i64),
     Click {
         x: i64,
@@ -33,6 +35,8 @@ pub enum Do {
     /// Words of the page, kept as proof.
     Quote(String),
     Done(String),
+    /// A literal answer for Copy Answer. Without text, reuse the last unsupported insert.
+    Cells(Option<String>),
     /// Keeps the text of the page that a step just opened, for the next question.
     Read,
     /// A control that may not be there yet, by name: press, fill or pick.
@@ -63,6 +67,7 @@ impl Cmd {
                 | Do::Quote(_)
                 | Do::Read
                 | Do::Done(_)
+                | Do::Cells(_)
         )
     }
 
@@ -76,13 +81,13 @@ impl Cmd {
     }
 
     pub fn text(&self) -> &str {
-        if let Do::Type(_, t) = &self.what { t } else { "" }
+        if let Do::Type(_, t) | Do::Insert(_, t) = &self.what { t } else { "" }
     }
 
     /// The number of the control it names.
     pub fn el(&self) -> Option<i64> {
         match self.what {
-            Do::Press(n) | Do::Focus(n) | Do::Type(Some(n), _) => Some(n),
+            Do::Press(n) | Do::Focus(n) | Do::Type(Some(n), _) | Do::Insert(Some(n), _) => Some(n),
             _ => None,
         }
     }
@@ -214,14 +219,14 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
     if let Some(n) = rest.strip_prefix('#') {
         let digits = n.find(|c: char| !c.is_ascii_digit()).unwrap_or(n.len());
         let (n, tail) = (n[..digits].parse::<i64>().unwrap_or(0), n[digits..].trim().trim_start_matches(':'));
-        if !["press", "click", "type", "focus"].contains(&verb.as_str()) {
+        if !["press", "click", "type", "insert", "focus"].contains(&verb.as_str()) {
             return if prose { vec![] } else { bad("this command takes no #N") };
         }
         let Some(e) = list.and_then(|l| l.get(n)) else { return bad(&format!("no element #{n} in the list")) };
         if verb != "focus" && e.enabled == Some(false) {
             return bad(&format!("element #{n} is disabled"));
         }
-        if verb != "type" {
+        if verb != "type" && verb != "insert" {
             return if tail.is_empty() {
                 vec![cmd(if verb == "focus" { Do::Focus(n) } else { Do::Press(n) })]
             } else {
@@ -229,8 +234,11 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
             };
         }
         let Some(text) = unquote(tail).filter(|t| !t.is_empty()) else {
-            return bad("type #N needs quoted text: type #N \"text\"");
+            return bad(&format!("{verb} #N needs quoted text: {verb} #N \"text\""));
         };
+        if verb == "insert" {
+            return vec![cmd(Do::Insert(Some(n), text))];
+        }
         // Only a web address or words to search for, as with open.
         if is_address(e.name())
             && let Ok(Some(m)) = SCHEME.captures(text.as_str())
@@ -241,6 +249,13 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
         return vec![cmd(Do::Type(Some(n), text))];
     }
     let what = match verb.as_str() {
+        "done" if rest == "cells" => Do::Cells(None),
+        "done" if rest.starts_with("cells ") => {
+            let Ok(text) = serde_json::from_str::<String>(&rest["cells ".len()..]) else {
+                return bad("done cells takes a JSON-quoted string, or no argument after a refused insert");
+            };
+            Do::Cells(Some(text))
+        }
         "type" | "say" | "done" | "note" | "quote" | "open" => {
             let quoted = rest.starts_with(['"', '\'']);
             if !quoted && prose {
@@ -275,6 +290,11 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
                 }
             }
         }
+        "insert" if !rest.starts_with(['"', '\'']) && prose => return vec![],
+        "insert" => match unquote(rest).filter(|t| !t.is_empty()) {
+            Some(t) => Do::Insert(None, t),
+            None => return bad("insert needs quoted text: insert \"text\""),
+        },
         "read" if rest.is_empty() => Do::Read,
         "press" | "hold" | "release" if rest.is_empty() => return bad("needs a key"),
         "press" => match combo(if rest.contains('+') { rest } else { rest.split(' ').next().unwrap_or("") }) {
@@ -375,6 +395,8 @@ mod tests {
             ("press \"Go on\"", late("press", "Go on", "")),
             ("fill \"To\" \"a \\\"b\\\"\\n\"", late("fill", "To", "a \"b\"\n")),
             ("fill #1 \"cats\"", Ok(Do::Type(Some(1), "cats".into()))),
+            ("insert \"a\\tb\\nc\\td\"", Ok(Do::Insert(None, "a\tb\nc\td".into()))),
+            ("insert #1 \"cats\"", Ok(Do::Insert(Some(1), "cats".into()))),
             ("type “hi”", Ok(Do::Type(None, "hi".into()))),
             (
                 "say \"The top story is “Cats,” it's \"new\"\"",
@@ -407,12 +429,22 @@ mod tests {
             "open \"mailto:a@b.org?cc=c@d.org\"",
             "scroll 5 5 1",
             "type #1 cats",
+            "insert cats",
+            "insert \"\"",
+            "insert \"a",
+            "insert #2 \"a\"",
         ] {
             assert!(one(bad).is_err_and(|e| e.starts_with("rejected")), "{bad}: {:?}", one(bad));
         }
-        for prose in
-            ["", "Type the query into the box", "I will press the button", "Click on Go", "Press the Go button", "```"]
-        {
+        for prose in [
+            "",
+            "Insert the rows",
+            "Type the query into the box",
+            "I will press the button",
+            "Click on Go",
+            "Press the Go button",
+            "```",
+        ] {
             assert_eq!(one(prose), Err("prose".into()), "{prose}");
         }
     }

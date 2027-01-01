@@ -15,6 +15,32 @@ final class Worker: ObservableObject {
     enum Fix: Equatable { case page(SettingsView.Page), allow(String) }
 
     @Published var phase = Phase.idle
+    let pointing = Pointing()
+    private var correctedItem: PointedItem?
+    @Published private(set) var correctionProblem: String?
+    var canUsePointInTask: Bool {
+        if case .paused = phase, let picked = pointing.item {
+            return known && talksTo == connection && agent == nil && host == nil && picked.app == app
+                && Self.pointNumber(picked, in: lists.last?.entries ?? []) != nil
+        }
+        return false
+    }
+
+    func correct(_ instruction: String, with item: PointedItem) throws {
+        guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw Refused("Describe what should change in the paused task.")
+        }
+        try item.recheck(ignoringPanel: pointing.panelNumber)
+        guard canUsePointInTask else {
+            throw Refused("The paused task can’t identify this control. Point to a visible button or field in the task’s window.")
+        }
+        ask(instruction, in: item.app, point: item)
+    }
+
+    private static func pointNumber(_ item: PointedItem, in entries: [Entry]) -> Int? {
+        let matches = entries.filter { item.node.same($0.node) && Reading.actionable.contains($0.element.role) }
+        return matches.count == 1 ? matches[0].element.n : nil
+    }
     @Published var doing = ""
     var started = Date()
     /// The pointer is on the bar: nothing counts down.
@@ -55,6 +81,10 @@ final class Worker: ObservableObject {
 
     /// The agent that gave the task; nil: the user did.
     private(set) var agent: UUID?
+    private(set) var host: HostSession?
+    private var hostRequest: UUID?
+    var composing: () -> Bool = { false }
+
     /// The harness knows a task that can go on.
     var known = false
     private var connection = ""
@@ -64,9 +94,15 @@ final class Worker: ObservableObject {
     /// What the last answer took.
     @Published private(set) var task: Usage.Task?
     /// The conversation, in Usage; and what was said in one that was opened again, which the harness does not know.
-    private var session = UUID(), before: [[String]] = []
+    private var session = UUID()
+    private(set) var before: [[String]] = []
+    private var restoredDestination: String?
+    var startsFreshFromHistory: Bool {
+        guard let restoredDestination else { return false }
+        return before.isEmpty || restoredDestination != setup.settings.historyDestination || talksTo != connection
+    }
     /// The next words are about the answer that is there.
-    var goesOn: Bool { known || !before.isEmpty }
+    var goesOn: Bool { known || !before.isEmpty && !startsFreshFromHistory }
     /// What the harness said of the task under way; those that were stopped, until it has answered so many stops.
     private var spent: [String: Any] = [:]
     var record: Usage.Task?, late: [(task: Usage.Task, stops: Int)] = []
@@ -89,7 +125,8 @@ final class Worker: ObservableObject {
 
     init(setup: Setup, harness: Harness = Harness()) {
         (self.setup, self.harness) = (setup, harness)
-        input.told = { [weak self] in self?.user($0) }
+        pointing.cancel = { [weak harness] in harness?.send(["type": "cancel_point"]) }
+        input.told = { [weak self] in self?.user($0, event: $1) }
         input.ours = { [setup] in [setup.settings.shortcut, setup.settings.talk] }
         input.pointed = { [weak self] byUser in
             guard let self else { return }
@@ -102,10 +139,11 @@ final class Worker: ObservableObject {
         harness.got = { [weak self] in self?.got($0) }
         harness.gone = { [weak self] in
             guard let self else { return }
+            if pointing.sentModelRequest { pointing.failed("The model connection closed. Try again.") }
             (known, stops, talk, late) = (false, 0, talk + 1, [])
             if setup.listing { (setup.listing, setup.noList) = (false, "Part of Hansom stopped working.") }
             if setup.model == .checking { setup.model = .problem("Part of Hansom stopped working. Try again.") }
-            if busy { end(.problem("Part of Hansom stopped working. Ask again to restart it.")) }
+            if busy, host == nil { end(.problem("Part of Hansom stopped working. Ask again to restart it.")) }
         }
     }
 
@@ -117,22 +155,137 @@ final class Worker: ObservableObject {
         }
     }
 
+    // MARK: local host sessions
+
+    @MainActor func hostCall(_ command: HostCommand, from client: UUID) async throws -> String {
+        guard setup.settings.agents, setup.settings.hostControl, !setup.settings.settingUp else {
+            throw Refused("Enable host control in Hansom Settings → Assistants first.")
+        }
+        if composing() {
+            if host?.owner == client { stop() }
+            throw Refused("The user is composing a correction.")
+        }
+        if case .start(let bundle) = command {
+            setup.settings.guides.clear()
+            guard !busy else { throw Refused("Hansom already has a task or session.") }
+            setup.refresh()
+            guard setup.allowed else { throw Refused("Complete Hansom’s Mac permissions in Settings.") }
+            guard let binding = HostWindow(bundleID: bundle) else {
+                throw Refused("Focus a supported text document in an allowed native editor. For an unsaved document, use TextEdit.")
+            }
+            forget()
+            guard input.start() else {
+                setup.needsInput = true
+                throw Refused("Allow Input Monitoring in Hansom’s Mac permissions so you can take over.")
+            }
+            let session = HostSession(owner: client, surface: binding, permitted: { Agents.hostAllowed() })
+            (host, agent, app, started, askedAt, wants) = (session, client, binding.app, Date(), now(), nil)
+            let question = "Does code \(session.code) match your assistant? Let it read this document and edit at its selection for up to 10 minutes?\n\(binding.localName)"
+            (doing, phase) = ("Waiting for your approval", .asking(question))
+            say(question)
+            timer = .scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+            return "Session \(session.id.uuidString). Show the user code \(session.code) to match in Hansom. Call host_observe with the session ID."
+        }
+        guard let host, host.owner == client else { throw Refused("There is no host session of yours.") }
+        if case .stop(let id) = command {
+            guard id == host.id else { throw Refused("There is no host session of yours.") }
+            stop()
+            return "Host session stopped."
+        }
+        let id: UUID
+        switch command {
+        case .observe(let session), .act(let session, _, _): id = session
+        default: throw Refused("Unknown host request.")
+        }
+        guard id == host.id, hostRequest == nil else { throw Refused("Session is unavailable or already processing a request.") }
+        let request = UUID()
+        hostRequest = request
+        defer { if hostRequest == request { hostRequest = nil } }
+        if case .observe = command {
+            let until = now() + 30
+            while self.host === host, case .asking = phase, now() < until { try await Task.sleep(for: .milliseconds(100)) }
+        }
+        guard self.host === host, phase == .working else { throw Refused("No current approval. Check the code in Hansom and the state of this session.") }
+        let result: String = try await withCheckedThrowingContinuation { reply in
+            readQueue.async { reply.resume(with: Result { try host.run(command, from: client) }) }
+        }
+        guard self.host === host, phase == .working, !composing(), Agents.hostAllowed() else { throw Refused("The session ended. An action already sent may have applied.") }
+        return result
+    }
+
     // MARK: start, stop, go on
 
+    var canChooseGuides: Bool { !busy && agent == nil && host == nil && !setup.settings.hostOnly }
+
+    /// The request about a selected picture during which the user went to another app.
+    private var leftDuring: UUID?
+    /// Brings the selection and its question back while the task made from them has done nothing yet.
+    private var selection: (restore: (String) -> Void, steps: Int)?
+
+    /// A question about a selected picture may become a task in the browser.
+    var canResearchPoint: Bool { !busy && host == nil && !setup.settings.hostOnly && !setup.settings.settingUp }
+
+    /// What the model saw in the selected picture. It never counts as the user's words.
+    struct VisualResearch {
+        let description: String
+        /// The window still shows what the user pointed to.
+        let current: Bool
+
+        init?(_ description: String, current: Bool) {
+            let plain = String(String.UnicodeScalarView(description.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : $0 }))
+            let words = String(plain.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(600))
+            guard !words.isEmpty else { return nil }
+            (self.description, self.current) = (words, current)
+        }
+        var payload: [String: Any] { ["description": description, "current": current] }
+    }
+
+    /// The user's question about a selected picture needs the web: a new task, with their words as they are.
+    func research(_ question: String, about description: String, from item: PointedItem, left: Bool = false) {
+        guard !left else { return pointing.message = "You went to another app, so the search did not start. Send it again to start it." }
+        guard canResearchPoint else { return pointing.message = "Hansom is busy. Ask again when it is done." }
+        guard item.mayShow else { return pointing.message = "App access changed. Point again in an allowed app." }
+        let current = (try? item.recheck(ignoringPanel: pointing.panelNumber)) != nil
+        guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let visual = VisualResearch(description, current: current) else {
+            return pointing.message = "Hansom could not tell what to look for. Ask again."
+        }
+        // From Finder, whose windows are not shown, when the source has changed: what is there now is not what they meant.
+        guard let front = current ? item.app : .finder else { return pointing.message = "Point to the item again." }
+        let kept = (pointing.keep(question), steps)
+        forget()  // what was said before is about something else
+        selection = kept
+        ask(question, in: front, visual: visual)
+    }
+
     /// A new task, a change to the one under way, or more after an answer.
-    func ask(_ text: String, in front: NSRunningApplication, for agent: UUID? = nil) {
+    func ask(_ text: String, in front: NSRunningApplication, for agent: UUID? = nil, point: PointedItem? = nil, useGuides: Bool = false, visual: VisualResearch? = nil) {
+        let sameLocalTask = busy && known && self.agent == nil && host == nil && talksTo == connection
+        let guides = useGuides && canChooseGuides && agent == nil && point == nil && !setup.settings.guides.selected.isEmpty
+            ? setup.settings.guides.take(for: setup.settings.guideConnection) : []
+        setup.settings.guides.clear()
+        (correctedItem, correctionProblem) = (point, nil)
+        pointing.clear()
+        if visual == nil { selection = nil }
+        if host != nil { stop() }
         self.agent = agent
-        if talksTo != connection { (known, before) = (false, []) }
+        if talksTo != connection || startsFreshFromHistory { (known, before) = (false, []) }
+        restoredDestination = nil
         let more = busy && known, current = busy && app?.isTerminated == false ? app : nil
         if case .paused = phase {} else if busy { halt() }
         if more { if phase != .working { resumed() } } else {  // nothing of another conversation counts for this one
             note(.stopped)
             (started, spent) = (Date(), [:])
         }
-        begin(["type": "task", "text": text, "new": !known, "before": known ? [] : before, "instead": phase == .stopped, "more": more], in: current ?? front)
+        var request: [String: Any] = ["type": "task", "text": text, "new": !known, "before": known ? [] : before, "instead": phase == .stopped, "more": more]
+        if !guides.isEmpty { request["guides"] = guides }
+        if sameLocalTask, useGuides, agent == nil, point == nil { request["retain_guides"] = true }
+        if let point { request["point_correction"] = point.content.referent }
+        if let visual { request["visual_research"] = visual.payload }
+        begin(request, in: current ?? front)
     }
 
     func goOn() {
+        guard !pointing.active, correctionProblem == nil else { return }
         guard case .paused = phase, let app else { return }
         guard !app.isTerminated else { return end(.problem("The app Hansom was working in was closed. Open it, then ask again.")) }
         // What was said before stays with the provider and account it was said to.
@@ -201,12 +354,14 @@ final class Worker: ObservableObject {
 
     /// The harness, running, with the settings as they are now.
     func tellSettings() throws {
+        guard !setup.settings.hostOnly else { return }
         if !harness.running { try harness.start() }
         harness.send(setup.settings.forHarness)
     }
 
     /// Does the chosen model answer, and can it see?
     func checkModel() {
+        guard setup.settings.picked, !setup.settings.hostOnly else { return }
         (checks, checked) = (checks + 1, talksTo)
         // Also without a key: the harness forgets the old one.
         do { try tellSettings() } catch { return setup.model = .problem("Part of Hansom is missing. Install Hansom again.") }
@@ -237,7 +392,8 @@ final class Worker: ObservableObject {
 
     /// By the user, or by a step of Hansom behind their windows.
     private func cameForward(_ app: NSRunningApplication?) {
-        guard Behind.on, let app, app != .current else { return }
+        if let app, app != .current, let item = pointing.item { leftDuring = app == item.app ? nil : pointing.pending }
+        guard host == nil, Behind.on, let app, app != .current else { return }
         guard busy, let working = self.app else { return Behind.userIs(in: app) }
         let id = app.processIdentifier, came = app == working && Behind.isBehind(id)
         // Else it is what the user just clicked, or launched: that can take a while.
@@ -265,7 +421,12 @@ final class Worker: ObservableObject {
         (visited, leftSince) = (true, now())
     }
 
-    private func user(_ act: UserInput.Act) {
+    private func user(_ act: UserInput.Act, event: CGEvent) {
+        if host != nil {
+            if UserInput.endsHost(act, event: event, editor: app?.processIdentifier, overBar: overBar(), overStop: phase == .working && overStop(),
+                                  hasKeyWindow: NSApp.keyWindow != nil, frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier) { stop() }
+            return
+        }
         if let app, Behind.isBehind(app.processIdentifier) {  // they work in another app
             switch (phase, act) {
             case (_, .escapedTwice): stop()
@@ -311,6 +472,7 @@ final class Worker: ObservableObject {
 
     /// `moved`: only the mouse, so it goes on by itself once that is left alone.
     func pause(moved: Bool) {
+        if host != nil { return stop() }
         (visited, touched) = (false, false)
         if case .paused = phase, !moved { phase = .paused(goesOn: nil) }  // the user has something to say
         guard phase == .working else { return }
@@ -319,13 +481,16 @@ final class Worker: ObservableObject {
     }
 
     func stop() {
+        pointing.clear()
         guard busy else { return }
+        if host != nil { return end(.stopped) }
         if case .paused = phase {} else { halt() }
         end(.stopped)
     }
 
     /// The next task is a new one.
     func forget() {
+        restoredDestination = nil
         stop()
         (known, before, agent, phase) = (false, [], nil, .idle)
         readQueue.async { WakeUp.undo() }
@@ -354,20 +519,26 @@ final class Worker: ObservableObject {
             showLast()
             return true
         }
-        let turns = old.turns(Usage(harness.logs))
+        let usage = Usage(harness.logs), turns = old.turns(usage)
         guard let (took, answer) = turns.last else { return false }
         (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1), took)  // the harness has another one
-        before = took.provider == Usage.Task(at: Date(), settings: setup.settings).provider ? turns.map { [$0.task.text, $0.answer] } : []
+        let current = Usage.Task(at: Date(), settings: setup.settings)
+        restoredDestination = current.destination
+        let tail = old.tasks.reversed().prefix { $0.canRestore(at: current) }
+        let reusable = Set(tail.map(\.id))
+        before = turns.filter { reusable.contains($0.task.id) }.map { [$0.task.text, $0.answer] }
         phase = .answer(answer)
         return true
     }
 
     /// Everything kept of it; true if it was the one that is shown or goes on.
-    func delete(_ old: Session) -> Bool {
-        let mine = task.map { ($0.session ?? $0.id) == old.id } == true || !busy && session == old.id
+    func delete(_ old: Session.Removal) throws -> Bool {
+        let mine = task.map {
+            ($0.session ?? $0.id) == old.id && ($0.log.map(old.logs.contains) ?? old.logs.isEmpty)
+        } ?? (!busy && session == old.id)
         if mine, !busy { forget() }
         if mine { (last, task) = (nil, nil) }
-        Usage(harness.logs).delete(old)
+        try Usage(harness.logs).deleteLogs(old.logs)
         return mine
     }
 
@@ -380,6 +551,7 @@ final class Worker: ObservableObject {
     }
 
     func quit() {
+        host?.revoke()
         hands.stop()
         hands.queue.sync {}
         readQueue.sync { WakeUp.undo() }
@@ -428,6 +600,9 @@ final class Worker: ObservableObject {
     }
 
     private func end(_ p: Phase) {
+        (correctedItem, correctionProblem) = (nil, nil)
+        host?.revoke()
+        (host, hostRequest) = (nil, nil)
         rest()
         let done = note(p)
         (seen, latest, lists, list) = ([:], nil, [], nil)  // nothing of the other app is held between tasks
@@ -446,10 +621,16 @@ final class Worker: ObservableObject {
         }
         (timer, endedAt, phase) = (nil, now(), p)
         ended()
+        if case .problem(let why, _) = p, let selection, selection.steps == steps { selection.restore(why) }
+        selection = nil
     }
 
     /// Four times a second while a task is under way.
     private func tick() {
+        if let host {
+            if composing() || host.ended || !Agents.hostAllowed() || app?.isTerminated != false || app?.bundleURL.map(setup.settings.access.allows) != true { stop() }
+            return
+        }
         if busy, let app, !Self.may(app) {  // turned off in Settings meanwhile
             if case .paused = phase {} else { halt() }
             return end(.problem("\(app.localizedName ?? "The app") is now off for Hansom, so it stopped.", fix: .page(.apps)))
@@ -480,6 +661,9 @@ final class Worker: ObservableObject {
     private func got(_ m: [String: Any]) {
         let text = m["text"] as? String ?? ""
         switch m["type"] as? String {
+        case "point_answer":
+            let left = pointing.pending != nil && leftDuring == pointing.pending
+            pointing.received(m, research: { [weak self] in self?.research($0, about: $1, from: $2, left: left) })
         case "stopped":
             stops = max(0, stops - 1)
             let used = m["used"] as? [String: Any] ?? [:]
@@ -507,12 +691,16 @@ final class Worker: ObservableObject {
                 if !there.contains(where: { $0.id == setup.settings.model }) { setup.settings.model = first.id }
                 if setup.model != .ok { checkModel() }
             }
+        case _ where host != nil: break  // a planner reply cannot drive a host session
         case "end" where busy && stops == 0:  // else it ended just before the user said more
             spent = m["used"] as? [String: Any] ?? [:]
             if m["ok"] as? Bool == true { return end(.answer(text.isEmpty ? "Done." : text)) }
             setup.refresh()
             end(.problem(text.isEmpty ? "Hansom stopped before the task was done. Ask again." : text, fix: missing ?? (text.localizedCaseInsensitiveContains("in Settings") ? .page(.model) : nil)))
         case _ where stops > 0 || !busy: break
+        case "capture" where phase == .working && m["first_seq"] as? Int == firstSeq:
+            doing = "Checking the current view"
+            eyes?.refresh()
         case "run": run(m)
         case "thinking": doing = "Thinking"
         case "say": doing = text
@@ -560,6 +748,13 @@ final class Worker: ObservableObject {
     func answer(_ yes: Bool) {
         // A click that was on its way before the question came up is no yes.
         guard case .asking = phase, !yes || now() > askedAt + 0.5 else { return }
+        if let host {
+            guard yes, !host.expired, Agents.hostAllowed(), host.surface.current() else { return stop() }
+            host.approve()
+            stayAwake()
+            (doing, phase) = ("Local assistant · \(host.surface.localName)", .working)
+            return
+        }
         if !yes { asked = nil }
         resumed()
         stayAwake()
@@ -567,6 +762,15 @@ final class Worker: ObservableObject {
         let ticket = hands.ticket, message: [String: Any] = ["type": "answer", "id": question, "yes": yes]
         // The bar must be out of the way first, or it is in front of the very button it allows.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { if ticket == self.hands.ticket { self.harness.send(message) } }
+    }
+
+    func pauseForPointClarification() {
+        pause(moved: false)
+        correctionProblem = "Paused. Point again or describe which item to use."
+    }
+
+    static func canStartCorrection(action: String, sameNode: Bool, sameApp: Bool, current: Bool) -> Bool {
+        ["press", "focus", "type", "insert"].contains(action) && sameNode && sameApp && current
     }
 
     private func run(_ m: [String: Any]) {
@@ -601,11 +805,18 @@ final class Worker: ObservableObject {
                     && (then.map != latest.map || latest.grid.differs(from: then.grid, near: (x, y), width: then.map.width, height: then.map.height))
             }
         }
+        if let item = correctedItem {
+            guard Self.canStartCorrection(action: action, sameNode: job.entry.map { item.node.same($0.node) } == true,
+                                          sameApp: app == item.app, current: !stale && (try? item.recheck(ignoringPanel: pointing.panelNumber)) != nil) else {
+                return pauseForPointClarification()
+            }
+        }
         let e = job.entry?.element
         let name = [m["label"] as? String ?? "", e?.ancestor ?? ""].first { !$0.isEmpty }
         doing = Self.words(action, name, job)
         mayFollow = !stale && !Behind.isBehind(app.processIdentifier) && NSWorkspace.shared.frontmostApplication == app
         steps += 1
+        selection = nil
         if ["press", "click", "keys", "open"].contains(action) { steppedAt = now() }
         opening = action == "open" && !stale
         if stale { return reply(id, Outcome(error: "stale_target: the screen has changed")) }
@@ -616,6 +827,7 @@ final class Worker: ObservableObject {
     }
 
     private func finished(_ id: Int, _ job: Job, _ out: Outcome) {
+        if job.ticket == hands.ticket, out.error == nil { correctedItem = nil }
         (held, opening) = (out.held, false)
         if ["press", "click", "keys", "open"].contains(job.action) { steppedAt = now() }
         if out.error?.hasPrefix("user_there") == true, let there = out.opened.flatMap({ NSRunningApplication(processIdentifier: $0) }), job.ticket == hands.ticket, Self.may(there) {
@@ -658,6 +870,7 @@ final class Worker: ObservableObject {
         switch action {
         case "press", "click", "focus": return name.map { "Pressing \($0)" } ?? "Clicking"
         case "type": return "Typing"
+        case "insert": return "Inserting at the selection"
         case "keys": return "Pressing " + job.keys.map { signs[Keys.name($0) ?? $0] ?? $0.capitalized }.joined(separator: "+")
         case "scroll": return "Scrolling"
         case "open": return "Opening " + (job.text.map { URL(string: $0)?.host() ?? $0 } ?? "")
@@ -753,6 +966,9 @@ final class Worker: ObservableObject {
         }
         list = (r.offscreen, size, r.secrets)
         var m: [String: Any] = ["type": "elements", "table": lists.last!.id, "frame_seq": seq, "frame": size]
+        if let correctedItem, correctedItem.app == app {
+            m["pointed"] = Self.pointNumber(correctedItem, in: r.entries)
+        }
         if same { m["unchanged"] = true } else {
             m["elements"] = r.entries.map(\.element.json)
             m["truncated"] = r.truncated
@@ -781,7 +997,7 @@ final class Worker: ObservableObject {
     }
 
     private func send(focus: [String: String]?, after: Int?) {
-        var m: [String: Any] = ["type": "state", "app": app?.localizedName ?? "", "held": held]
+        var m: [String: Any] = ["type": "state", "app": app?.localizedName ?? "", "first_seq": firstSeq, "held": held]
         m["after"] = after
         m["focus"] = focus
         if stateSent != m as NSDictionary { harness.send(m) }

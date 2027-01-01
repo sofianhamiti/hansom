@@ -6,6 +6,8 @@ struct Welcome: View {
     @ObservedObject var settings: Settings
     @ObservedObject var voice: Voice
     @StateObject var apps = Installed()
+    @StateObject var hostEditors = Installed()
+    @StateObject private var diagnostic = Diagnostic()
     var check: () -> Void = {}, list: () -> Void = {}, start: () -> Void = {}
     @AccessibilityFocusState private var atTitle: Bool
 
@@ -14,13 +16,13 @@ struct Welcome: View {
         if !setup.control { return .control }
         if !setup.screen { return setup.screenGiven ? .restart : .screen }
         if !setup.allowed { return .input }
-        return .page(setup.model == .ok ? setup.page : min(setup.page, .connect))
+        return .page(setup.plannerReady ? setup.page : min(setup.page, .connect))
     }
     private var number: Int? {
         switch step {
         case .control: 1
         case .screen, .input, .restart: 2
-        case .page(let page): [.providers: 3, .connect: 3, .apps: 4, .voice: 5][page]
+        case .page(let page): [.providers: 3, .connect: 3, .apps: 4][page]
         }
     }
 
@@ -32,6 +34,7 @@ struct Welcome: View {
             setup.cancelLogin()
             (setup.signingIn, setup.page) = (nil, .providers)
         }
+        case .page(.apps) where settings.hostOnly: return { setup.page = .providers }
         case .page(let page): return { setup.page = Setup.Page(rawValue: page.rawValue - 1)! }
         default: return nil
         }
@@ -41,8 +44,8 @@ struct Welcome: View {
         VStack(spacing: 0) {
             Face(mood: step == .page(.ready) ? .done : .waiting, size: 55).padding(.top, 34)
             HStack(spacing: 8) {
-                if let number { ForEach(1..<6) { Circle().fill(Color.primary.opacity($0 == number ? 0.75 : 0.15)).frame(width: 5, height: 5) } }
-            }.frame(height: 5).padding(.top, 21).accessibilityElement(children: .ignore).accessibilityLabel(number.map { "Step \($0) of 5" } ?? "")
+                if let number { ForEach(1..<5) { Circle().fill(Color.primary.opacity($0 == number ? 0.75 : 0.15)).frame(width: 5, height: 5) } }
+            }.frame(height: 5).padding(.top, 21).accessibilityElement(children: .ignore).accessibilityLabel(number.map { "Step \($0) of 4" } ?? "")
             page
         }.padding(.bottom, 34).frame(width: 500)  // the short pages are 500 by 309, the golden ratio
             .onChange(of: step) { atTitle = true }
@@ -64,46 +67,57 @@ struct Welcome: View {
         case .restart:
             sheet("Restart Hansom once", Text("It comes back here by itself.")) {} buttons: { main("Restart Hansom", setup.relaunch) }
         case .page(.providers):
-            sheet("Choose your AI provider", Text("It gets what you ask, and names, text and pictures\nof the apps you allow.")) {
-                card(Form { ForEach(Settings.Provider.allCases, id: \.self, content: provider) })
+            sheet("How will you use Hansom?", Text("Choose where to give your requests.")) {
+                card(Form {
+                    route("My ChatGPT plan", detail: "Ask in Hansom") {
+                        setup.pick(.openai)
+                        settings.chatGPT = true
+                    }
+                    route("Claude Code or Codex", detail: "Edit selected text with your account") {
+                        settings.useHost()
+                        (setup.page, setup.changes) = (.apps, false)
+                    }
+                    DisclosureGroup("API or local model", isExpanded: $setup.moreProviders) {
+                        ForEach(Settings.Provider.allCases, id: \.self, content: provider)
+                    }
+                })
             } buttons: {}
         case .page(.connect):
-            sheet("Connect to \(settings.provider == .other ? "your provider" : settings.provider == .local ? settings.runner.name : settings.provider.rawValue)", setup.fetched.map { Text("Downloading, \(Int($0 * 100))%. Then your browser opens.") } ?? (setup.loggingIn == nil ? nil : Text("Sign in in your browser.")) ?? problem.map { Text("\(sign("exclamationmark.triangle.fill", .orange)) \($0)") } ?? Text(settings.provider == .local ? "It runs on your Mac." : "Your provider may charge for use.")) {
+            sheet("Connect to \(connectionName)", connectionDetail) {
                 card(SettingsView(page: .model, setup: setup, settings: settings, voice: voice, short: true, check: check, list: list))
             } buttons: { connect }
         case .page(.apps):
-            sheet("Choose the apps Hansom can use", Text("You can change this later.")) {
-                card(Form { AppList(settings: settings, list: apps, height: 192) }).onAppear {
+            let choices = settings.hostOnly ? hostEditors : apps
+            sheet(settings.hostOnly ? "Choose your text editor" : "Choose the apps Hansom can use", Text(settings.hostOnly ? "Turn on your editor. You approve each document before your assistant can read it and edit selected text." : "Your model receives your request, text and sometimes pictures from the apps you allow.")) {
+                card(Form { AppList(settings: settings, list: choices, height: 192, hostSetup: settings.hostOnly) }).onAppear {
                     let open = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
-                    if apps.apps.isEmpty { apps.load(first: [Settings.ownBrowser, NSRunningApplication.finder?.bundleURL].compactMap { $0 } + open) }
+                    if choices.apps.isEmpty { choices.load(first: [Settings.ownBrowser, NSRunningApplication.finder?.bundleURL].compactMap { $0 } + open, forHost: settings.hostOnly) }
                 }
-            } buttons: { main("Continue", key: apps.search.isEmpty) { (setup.page, apps.search) = (.voice, "") } }
-        case .page(.voice):
-            sheet("Speak instead of typing", Text((settings.talk.map { "Hold \($0.text) and say" } ?? "Say") + " what you need.\nYour voice never leaves your Mac.")) {
-                speech.font(.system(size: 14)).lineSpacing(3).foregroundStyle(Color.hint).multilineTextAlignment(.center)
             } buttons: {
-                switch voice.model {
-                case .none, .problem:
-                    second("Not Now") { setup.page = .ready }
-                    main(voice.model == .none ? "Download Voice Input" : "Try Again", voice.install)
-                case .loading, .ready:
-                    if voice.refused { second("Allow Microphone") { Setup.open("Microphone") } }
-                    main("Continue") { setup.page = .ready }
+                main(settings.hostOnly && !hostEditors.apps.contains(where: settings.access.allows) ? "Choose Editor Later" : "Continue", key: choices.search.isEmpty) {
+                    (setup.page, choices.search) = (.ready, "")
                 }
             }
         case .page(.ready):
-            sheet("Hansom is ready", Text("Click \(Text(Image(nsImage: Self.tie)).accessibilityLabel("the bow tie")) in the menu bar\(settings.shortcut.map { ", or press \($0.text)" } ?? "").")) {
+            let hostNext = hostEditors.apps.contains(where: settings.access.allows)
+                ? "Select text in your editor, start a new Claude Code or Codex session and ask it to edit your selection."
+                : "Allow your editor in Settings → Apps. Then start a new Claude Code or Codex session and ask it to edit selected text."
+            sheet(settings.hostOnly ? "Use Hansom in your assistant" : "Hansom is ready", settings.hostOnly ? Text(hostNext) : Text("Click \(Text(Image(nsImage: Self.tie)).accessibilityLabel("the bow tie")) in the menu bar\(settings.shortcut.map { ", or press \($0.text)" } ?? "").")) {
                 card(Form { Section {
-                    LabeledContent("Pause") { Text("Move the mouse or press a key").foregroundStyle(Color.hint) }
+                    LabeledContent(settings.hostOnly ? "Take over" : "Pause") { Text(settings.hostOnly ? "Click or type in your editor" : "Move the mouse or press a key").foregroundStyle(Color.hint) }
                     LabeledContent("Stop") { Text("Press Esc twice").foregroundStyle(Color.hint) }
-                    HStack {
-                        Text("AI provider")
-                        Spacer(minLength: 24)
-                        Text(settings.provider == .other ? URL(string: settings.address)?.host ?? "Your own" : settings.provider.rawValue).foregroundStyle(Color.hint).lineLimit(1).truncationMode(.middle)
-                        Button("Change…") { (setup.changes, setup.before, setup.page) = (true, settings.provider, .providers) }
+                    if !settings.hostOnly {
+                        HStack {
+                            Text("AI provider")
+                            Spacer(minLength: 24)
+                            Text(settings.provider == .other ? URL(string: settings.address)?.host ?? "Your own" : settings.provider.rawValue).foregroundStyle(Color.hint).lineLimit(1).truncationMode(.middle)
+                            Button("Change…") { (setup.changes, setup.before, setup.page) = (true, settings.provider, .providers) }
+                        }
                     }
                 } })
-            } buttons: { main("Start a Task", start) }
+            } buttons: {
+                if settings.hostOnly { main("Finish Setup") { NSApp.keyWindow?.performClose(nil) } } else { main("Start a Task", start) }
+            }
         }
     }
 
@@ -133,20 +147,39 @@ struct Welcome: View {
                     second("Back", back).keyboardShortcut("[", modifiers: .command)
                     Spacer(minLength: 0)
                 }
+                if let problem {
+                    Button("Error Details") { diagnostic.open = true }
+                        .popover(isPresented: $diagnostic.open) {
+                            Self.errorDetails(problem)
+                        }
+                }
                 buttons()
             }.frame(width: 440, height: 29).padding(.top, 21)
         }
     }
 
+    static func errorDetails(_ problem: String) -> some View {
+        ScrollView {
+            Text(problem).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).padding()
+        }.frame(width: 360, height: 170)
+    }
+
+    private final class Diagnostic: ObservableObject { @Published var open = false }
+
     /// What the page needs between its words and its buttons, without scrolling.
     private var room: CGFloat {
         switch step {
-        case .page(.providers): 291
-        case .page(.connect): settings.plan || settings.provider == .openrouter ? 130 : 230
-        case .page(.apps): 230
-        case .page(.voice): 48
-        case .page(.ready): 120
-        default: 0
+        case .page(.providers): return setup.moreProviders ? 405 : 142
+        case .page(.connect): return settings.plan || settings.provider == .openrouter ? 130 : 230
+        case .page(.apps):
+            if settings.hostOnly, hostEditors.search.isEmpty {
+                let count = hostEditors.shown(hostSetup: true, access: settings.access).count
+                return min(230, 40 + 42 * CGFloat(max(1, count)))
+            }
+            return 230
+        case .page(.ready): return settings.hostOnly ? 80 : 120
+        default: return 0
         }
     }
 
@@ -177,14 +210,34 @@ struct Welcome: View {
 
     // MARK: the AI provider
 
+    private var connectionName: String {
+        if settings.provider == .other { return "your provider" }
+        return settings.provider == .local ? settings.runner.name : settings.provider.rawValue
+    }
+
+    private var connectionDetail: Text {
+        if let progress = setup.fetched { return Text("Downloading, \(Int(progress * 100))%. Then your browser opens.") }
+        if setup.loggingIn != nil { return Text("Sign in in your browser.") }
+        if let problem { return Text("\(Image(systemName: "exclamationmark.triangle.fill")) \(problem)") }
+        if settings.provider == .local { return Text("The model runs on your Mac.") }
+        return Text(settings.plan ? "Hansom uses your ChatGPT plan through Codex. Your plan limits apply." : "Your API provider bills this use to your provider account.")
+    }
+
     private func provider(_ one: Settings.Provider) -> some View {
         let connected = one == settings.provider && setup.model == .ok
-        return Button { setup.pick(one) } label: {
+        return route(one.rawValue, detail: connected ? "Connected" : note(one), connected: connected) {
+            setup.pick(one)
+            if one == .openai { settings.chatGPT = false }
+        }
+    }
+
+    private func route(_ title: String, detail: String, connected: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 8) {
-                Text(one.rawValue)
+                Text(title)
                 Spacer()
                 if connected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true) }
-                Text(connected ? "Connected" : note(one)).font(.system(size: 12)).foregroundStyle(Color.hint)
+                Text(detail).font(.system(size: 12)).foregroundStyle(Color.hint)
                 Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.hint).accessibilityHidden(true)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
@@ -194,7 +247,7 @@ struct Welcome: View {
         switch one {
         case .bedrock: "Your AWS account"
         case .openrouter: "Browser sign-in"
-        case .openai: "ChatGPT plan or API key"
+        case .openai: "API key"
         case .anthropic, .gemini, .azure: "API key"
         case .local: "A model on your Mac"
         case .other: "LiteLLM or another gateway"
@@ -218,22 +271,7 @@ struct Welcome: View {
         } else if login, setup.model != .unknown || !settings.signedIn { main("Sign In to AWS", setup.signInToAWS) } else { main("Check Connection", check) }
     }
 
-    // MARK: speaking
 
-    @ViewBuilder private var speech: some View {
-        let microphone = "Turn on Hansom’s microphone in System Settings."
-        switch voice.model {
-        case .none: Text("NVIDIA’s Parakeet v3, 480 MB, once.")
-        case .loading(let done):
-            ProgressView(value: done).frame(width: 240, height: 17)
-            Text(done < 0.99 ? "Downloading… You can continue." : "Preparing it for this Mac. You can continue.").padding(.top, 8)
-        case .ready where voice.refused: Text("\(sign("exclamationmark.triangle.fill", .orange)) \(microphone)")
-        case .ready: Text("\(sign("checkmark.circle.fill", .green)) Voice input is installed")
-        case .problem(let why): Text("\(sign("exclamationmark.triangle.fill", .orange)) \(why)")
-        }
-    }
-
-    private func sign(_ name: String, _ color: Color) -> Text { Text(Image(systemName: name)).foregroundStyle(color) }
 }
 
 /// Hansom itself, as a file to drag.

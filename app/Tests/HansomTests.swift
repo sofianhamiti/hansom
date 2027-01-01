@@ -396,6 +396,14 @@ private func logs(_ names: String...) throws -> URL {
     new.good = false
     usage.add(new)
     #expect(usage.all().map(\.good) == [false, nil] && usage.all()[0].saved == -30)
+    let model = UsageView.Model(usage)
+    (model.span, model.search) = (.week, "another request")
+    model.load(new)
+    #expect(model.span == .week && model.search.isEmpty && model.open == "all\(new.id)")
+    old.at = Date() - 40 * 86_400
+    usage.add(old)
+    model.load(old)
+    #expect(model.span == .all && model.open == "all\(old.id)")
     try FileManager.default.removeItem(at: folder.appendingPathComponent("runs/old"))
     #expect(usage.all().map(\.id) == [new.id])
     usage.add(old)  // a vote or a late reply does not bring it back

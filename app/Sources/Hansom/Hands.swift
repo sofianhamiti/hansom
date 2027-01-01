@@ -42,6 +42,8 @@ final class Hands {
     private var job = Job(ticket: 0, action: "", pid: 0)
     /// This job is done behind the user's windows, and the window last told that it has the keyboard.
     private var behind = false, target: Behind.Window?, openedFiles: pid_t?, clickedAt = 0.0, lastPoint = CGPoint.zero, told: (window: Behind.Window, pid: pid_t)?
+    /// What the user is asked about: the clipboard as it was, and the place that the text goes to.
+    private var clipboardAsked: (count: Int, place: String, node: AXNode)?
 
     private let lock = NSLock()
     private var current = 0
@@ -96,7 +98,7 @@ final class Hands {
             job.points = at.isEmpty ? [] : [CGPoint(x: at.midX, y: at.midY)]
             // A text in another window of the app gets the focus and still not the keys: they went into the document in front.
             let own = entry.node.node(kAXWindowAttribute)
-            if let own, entry.node.isText, !entry.node.isInList, AXNode(pid: job.pid).node(kAXFocusedWindowAttribute).map(own.same) == false {
+            if job.action != "insert", let own, entry.node.isText, !entry.node.isInList, AXNode(pid: job.pid).node(kAXFocusedWindowAttribute).map(own.same) == false {
                 AXUIElementPerformAction(own.element, kAXRaiseAction as CFString)
                 _ = own.set(kAXMainAttribute, kCFBooleanTrue)
                 usleep(100_000)
@@ -119,6 +121,7 @@ final class Hands {
             }
         case ("type", let e?): try type(job.text ?? "", in: e.node)
         case ("type", nil): try type(job.text ?? "")
+        case ("insert", let e): try insert(job.text ?? "", at: e?.node)
         case ("click", _): try click()
         case ("move", _): try mouse(button == nil ? .move : .drag, at: point())
         case ("drag", _): try drag()
@@ -262,6 +265,23 @@ final class Hands {
         if before != nil, try !wait(0.8, { Self.shows(text, before: held, now: node.value, number: node.role == "AXIncrementor") }) {
             throw Refused("text_not_shown: the field does not show the typed text")
         }
+    }
+
+    /// Where the cursor or the selection is, which it never moves.
+    private func insert(_ text: String, at listed: AXNode?) throws {
+        if !held.isEmpty || button != nil { throw Refused("off_target_app: a key or the mouse is held") }
+        try inFront(wait: 0.5)
+        let app = AXNode(pid: job.pid)
+        guard !text.isEmpty, !app.menuIsOpen, let node = app.focused else { throw Refused("insert_unsupported: a menu is open, or nothing has the keyboard") }
+        if let listed, !listed.same(node) { throw Refused("insert_unsupported: that element does not have the keyboard. Press it, then place the cursor") }
+        postedAt = now()
+        try Insert(text: text, clipboardIsTheirs: behind, agreed: { count, place in
+            defer { self.clipboardAsked = (count, place, node) }
+            return self.job.confirmed && self.clipboardAsked.map { $0.count == count && $0.place == place && $0.node.same(node) } == true
+        }, check: {
+            try self.inFront()
+            if !self.hasFocus(node) { throw Refused("insert_unsupported: the keyboard went elsewhere, so nothing was inserted") }
+        }, stopped: goOn, paste: { try self.press(["cmd", "v"]) }).run(in: node)
     }
 
     /// Without the focus: through Accessibility, and only believed when the field shows it.

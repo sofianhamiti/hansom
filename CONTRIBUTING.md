@@ -1,6 +1,12 @@
 # Contributing
 
-Bug reports with the exact words you typed are the most useful help. For a larger change, open an issue first.
+You can contribute by [trying one workflow](workflows/README.md). A pass, a failure, or a manual step all help. If you know a shortcut or a way to check the result, include it in your report. Two kinds of tips fit a workflow report. An **app tip** names a control or shortcut the app actually exposes. A **workflow tip** says how to reach or check a result, including any handoff between apps. One or two sentences is enough. If you tried the job with and without your tip, tell us whether it saved a step or corrected an error.
+
+To contribute a guide, add one short UTF-8 `SKILL.md` to `skills/apps/<name>/` or `skills/workflows/<name>/` (up to 8 KiB). The folder name is what people search for in Settings. Include the app version, a sample task and how you checked it in the pull request. The Mac app bundles these files at build time. To try a guide before contributing, import it with **+** in **Settings → Experimental**, then choose it from the book in the task bar.
+
+For a larger code change, open an issue first.
+
+When updating the table, link the report, record the tested versions and say how the result was checked. Label an individual user report as such. If results differ across versions or setups, keep both. A test against a simulated app belongs in the test notes rather than a row claiming the real app works.
 
 ## Build and test
 

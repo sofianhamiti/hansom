@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.27</string>
+	<string>0.1.34</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.27</string>
+	<string>0.1.34</string>
 	<key>SUFeedURL</key>
 	<string>https://github.com/sofianhamiti/hansom/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>

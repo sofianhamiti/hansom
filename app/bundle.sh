@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # Put Hansom.app together from a built harness:  bundle.sh OUT_DIR HARNESS
 # Signed with a certificate of this Mac, so macOS keeps its permissions across builds.
 # HANSOM_SIGNING=adhoc signs without it (tests): every build loses the permissions.
@@ -9,8 +9,11 @@ HARNESS="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 cd "$(dirname "$0")"
 APP="$OUT/Hansom.app"
 
-swift build ${HANSOM_SWIFT_FLAGS:-} -c release --product Hansom -Xswiftc -Osize
-BIN="$(swift build ${HANSOM_SWIFT_FLAGS:-} -c release --show-bin-path)"
+# The optional flags are whitespace-separated. Read them once without expanding globs.
+flags="${HANSOM_SWIFT_FLAGS:-}"
+read -r -a swift_build <<< "build ${flags//$'\n'/ }"
+swift "${swift_build[@]}" -c release --product Hansom -Xswiftc -Osize
+BIN="$(swift "${swift_build[@]}" -c release --show-bin-path)"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -21,6 +24,15 @@ cp "$HARNESS" "$APP/Contents/Resources/hansom-harness"
 cp Resources/Hansom-Info.plist "$APP/Contents/Info.plist"
 cp Resources/Hansom.icns "$APP/Contents/Resources/"
 cp Resources/prices.json "$APP/Contents/Resources/"
+# Ship only the reviewed guide text from each skill directory.
+for kind in apps workflows; do
+  for guide in "../skills/$kind/"*/SKILL.md; do
+    [ -f "$guide" ] && [ ! -L "$guide" ] && [ ! -L "${guide%/*}" ] || continue
+    dest="$APP/Contents/Resources/${guide#../}"
+    mkdir -p "${dest%/*}"
+    cp "$guide" "$dest"
+  done
+done
 # Without what only an app in a sandbox needs, and without the half for Intel.
 mkdir -p "$APP/Contents/Frameworks"
 ditto --arch arm64 "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
@@ -46,12 +58,19 @@ else
   # Read before local-identity.sh, which adds its keychain when it makes it.
   OLD="$(keychains)"
   trap 'printf "%s\n" "$OLD" | set_keychains' EXIT
-  ID="$(./local-identity.sh)" STAMP=--timestamp=none  # not hardened: that wants a team, or Sparkle does not load
+  ID="$(./local-identity.sh)"
+  stamp=(--timestamp=none)
   # A release: HANSOM_IDENTITY names the Developer ID certificate in that keychain. Apple wants a time stamp.
-  [ -z "${HANSOM_IDENTITY:-}" ] || { ID="$HANSOM_IDENTITY"; STAMP="--timestamp --options runtime"; }
+  [ -z "${HANSOM_IDENTITY:-}" ] || { ID="$HANSOM_IDENTITY"; stamp=(--timestamp --options runtime); }
   printf '%s\n%s\n' "$OLD" "$KC" | set_keychains
   # Now and then macOS does not find Apple's certificates at once.
-  sign() { for wait in 2 5 10 20; do codesign --force $STAMP --keychain "$KC" --sign "$ID" "$@" && return; sleep $wait; done; return 1; }
+  sign() {
+    for wait in 2 5 10 20; do
+      codesign --force "${stamp[@]}" --keychain "$KC" --sign "$ID" "$@" && return
+      sleep "$wait"
+    done
+    return 1
+  }
 fi
 for part in Autoupdate Updater.app; do sign "$SPARKLE/Versions/B/$part"; done
 sign "$SPARKLE"

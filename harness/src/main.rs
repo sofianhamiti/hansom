@@ -9,6 +9,7 @@ mod harness;
 mod lines;
 mod model;
 mod openai;
+mod pointed;
 mod screen;
 mod words;
 
@@ -71,6 +72,7 @@ async fn serve(runs: Option<PathBuf>) {
     let app = Rc::new(app::App::new());
     let mut settings = Settings::default();
     let mut harness = Rc::new(Harness::new(app.clone(), settings.clone(), Memory::default()));
+    let mut point_job: Option<JoinHandle<()>> = None;
     let mut checking: Option<JoinHandle<()>> = None;
     gate::warm();
     let mut job: Option<JoinHandle<()>> = None;
@@ -89,6 +91,22 @@ async fn serve(runs: Option<PathBuf>) {
                     take(&mut harness, &settings);
                     let harness = harness.clone();
                     spawn_local(async move { harness.model.warm().await });
+                }
+            }
+            "point" | "cancel_point" => {
+                if let Some(old) = point_job.take() {
+                    old.abort();
+                }
+                if v["type"] == "point" {
+                    let id = v["id"].clone();
+                    let (app, settings) = (app.clone(), settings.clone());
+                    point_job = Some(spawn_local(async move {
+                        let result = match serde_json::from_value::<pointed::Request>(v) {
+                            Ok(request) => request.answer(&settings).await,
+                            Err(_) => Err("Could not read the selected item.".into()),
+                        };
+                        app.send(pointed::message(id, result));
+                    }));
                 }
             }
             "check" => {
@@ -134,8 +152,18 @@ async fn serve(runs: Option<PathBuf>) {
                     if v["new"] == true {
                         *harness.m.borrow_mut() =
                             Memory::after(serde_json::from_value(v["before"].clone()).unwrap_or_default());
+                        harness.m.borrow_mut().visual = serde_json::from_value(v["visual_research"].clone()).ok();
                     }
                     harness.m.borrow_mut().tell(v["text"].as_str().unwrap_or("").trim(), v["instead"] == true);
+                    // Keep the existing approval only for a correction to the same local task.
+                    // Point and assistant commands must never opt themselves into a user's guides.
+                    let more = v["more"] == true;
+                    let point = !v["point_correction"].is_null();
+                    if !(more && v["retain_guides"] == true && v["new"] != true && !point) {
+                        harness.m.borrow_mut().guides =
+                            if more || point { Vec::new() } else { task_guides(&v["guides"]) };
+                    }
+                    harness.m.borrow_mut().referent = serde_json::from_value(v["point_correction"].clone()).ok();
                     app.open_log(runs.as_deref().filter(|_| v["log"] != false), v["new"] == true);
                 } else if harness.m.borrow().can_go_on() {
                     harness.m.borrow_mut().go_on();
@@ -158,6 +186,16 @@ async fn serve(runs: Option<PathBuf>) {
     }
 }
 
+/// The app offers at most one app guide and one workflow guide, each up to 8 KiB.
+fn task_guides(value: &serde_json::Value) -> Vec<String> {
+    let Some(values) = value.as_array().filter(|v| v.len() <= 2) else { return Vec::new() };
+    values
+        .iter()
+        .map(|v| v.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 8192 && !s.contains('\0')).map(str::to_owned))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
 /// The settings as they are now.
 fn take(harness: &mut Rc<Harness>, settings: &Settings) {
     if harness.settings != *settings {
@@ -166,7 +204,20 @@ fn take(harness: &mut Rc<Harness>, settings: &Settings) {
 }
 
 fn main() {
-    let runs = std::env::args().nth(1).map(PathBuf::from);
+    let runs = std::env::args_os().nth(1).map(PathBuf::from);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     LocalSet::new().block_on(&rt, serve(runs));
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+    #[test]
+    fn guide_wire_bounds_match_the_editor() {
+        let max = "x".repeat(8192);
+        assert_eq!(task_guides(&json!([max, max])).len(), 2);
+        for invalid in [json!(null), json!([max, max, max]), json!(["ok", ""]), json!([3]), json!([max + "x"])] {
+            assert!(task_guides(&invalid).is_empty());
+        }
+    }
 }

@@ -84,8 +84,12 @@ final class Harness {
         while let end = half.firstIndex(of: 10) {
             let line = half[..<end]
             half = Data(half[(end + 1)...])
-            trace?("< " + String(decoding: line, as: UTF8.self))
-            if let m = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { got(m) }
+            if let m = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                trace?(m["type"] as? String == "point_answer" ? "< point_answer" : "< " + String(decoding: line, as: UTF8.self))
+                got(m)
+            } else {
+                trace?("< " + String(decoding: line, as: UTF8.self))
+            }
         }
     }
 
@@ -95,9 +99,11 @@ final class Harness {
         func line(_ m: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: m, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data() }
         if let trace {
             var short = message
+            short.removeValue(forKey: "guides")
+            if short.removeValue(forKey: "point_correction") != nil { short["point_correction"] = "(pointed item)" }
             if message["key"] != nil { short["key"] = "(not shown)" }
             if let list = message["elements"] as? [Any] { short["elements"] = list.count }
-            trace("> " + String(decoding: line(short), as: UTF8.self))
+            trace(message["type"] as? String == "point" ? "> point" : "> " + String(decoding: line(short), as: UTF8.self))
         }
         let all = line(message) + [10] + bytes
         pipe.async { try? input.write(contentsOf: all) }  // a harness that is gone tells so by itself

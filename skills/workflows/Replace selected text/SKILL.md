@@ -1,0 +1,1 @@
+Read the current selection before editing. If it is empty or differs from the passage the user named, clarify the target. Replace the selected range once, then check the replacement and its surrounding text.
