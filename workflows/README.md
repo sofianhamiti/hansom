@@ -16,6 +16,17 @@ These results are from the **local 0.1.28 build, tested on December 31, 2026**. 
 
 A follow-up trial used the development helper with an optional PDF.js guide. It found both printed labels and returned both correct headings with the guide on and off. Each run took two actions. We have no measured speed or accuracy benefit for that guide.
 
+## Tested with the published 0.1.34
+
+These two were run with the [published 0.1.34](https://github.com/sofianhamiti/hansom/releases/tag/v0.1.34), installed from its signed DMG, on January 1, 2027. The Mac has Apple silicon and macOS 26.7.5. Each is one run with a live model, given to Hansom the way an assistant gives it a task (`do_task`).
+
+| App | Workflow | Result | What someone checked |
+| --- | --- | --- | --- |
+| Apple Notes 4.13 | Mark only the middle one of three unchecked items as done | Passed in 26 seconds, with no manual step | It was a checklist of its own. A separate picture of the window showed only the middle item checked. Reading the note back another way found all three lines unchanged and in order. |
+| Excel 16.115.3 | Fill the already selected B2:C3 of an inventory with Pencil, 12 and Eraser, 5 | Manual paste required, after 12 seconds | Hansom returned the exact rows, separated by tabs, and asked for a manual paste. The saved workbook still had all four cells blank. After one manual paste, the saved workbook was opened again another way: it had the four values, the numbers as numbers, and the four cells checked around them were unchanged. The 12 seconds end where the manual paste begins. |
+
+One run shows that it can work, not how often it does. The table at the top is from an older build and stays as it was, also where it says that Notes was untested.
+
 ## Try one and tell us
 
 Use a sample document you can share. For example, put a bold heading above two short paragraphs in TextEdit, select the first paragraph, and ask Hansom to replace it with two lines. Check the replacement, the bold heading, the second paragraph, and whether Hansom’s reply matches what happened.
