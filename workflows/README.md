@@ -20,13 +20,9 @@
 
 **Known issue in 0.1.34.** In headless tests, the released helper saved an unchanged schedule more than once in 3 of 10 runs and a room booking more than once in 2 of 3. The final data looked correct in every run. These buttons were labeled Save and did not ask for confirmation. We observed these repeats in an automated browser host.
 
-**Retested for 0.1.35.** We replayed eight recorded failures against a test server and counted its writes. Each run sent the intended values once. The forms showed the same editable fields after Save, so Hansom reported the result as unverified. A separate native WebKit test counted one submission from one Save press.
+**Retested for 0.1.35.** Hansom now checks the page after a Save, and asks before most repeats of the same Save with nothing changed. In 50 headless runs of the schedule and the room booking, with four AI models, no Save was repeated without that question. It asked once, and the test said yes. In 20 more runs on a page that looks the same whether it saved or not, Hansom said so when it could not tell.
 
-Hansom tracks a Save when it can read the whole form, the fields contain short, labeled text or choices, and the page buttons are an English Save and an optional Cancel. A password field, an open dialog or another button such as Delete puts a page outside this check.
-
-During one task, Hansom skips another Save with the same values on the same record. Changed values can be submitted after your approval when Hansom can identify the browser window and form. If a page leaves you unsure whether it saved, check the app first. You can ask Hansom to try again. Hansom asks before repeating a matching submission from any earlier task in the open conversation. Starting a new conversation or reopening one clears that check. The tests could count server writes. Hansom could see only the page and its messages.
-
-For a Save combined with another request, the receipt can include a visible lookup, a result shown by another app, or exact cells. A calculation the model does mentally can be omitted. Hansom tells you if it leaves out part of the answer.
+The check covers buttons that begin with Save, Update or Create, and the same words in a few other languages. It does not cover Return in a form field. Send, pay, book and delete buttons ask every time.
 
 [Report a workflow you tried](https://github.com/sofianhamiti/hansom/issues/new?template=workflow.yml) with the app, version, task and outcome. A failure or manual step is worth reporting. Use invented data. If you know a useful app control or shortcut, [contribute a short guide](../CONTRIBUTING.md).
 

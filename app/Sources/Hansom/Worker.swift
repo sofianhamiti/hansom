@@ -342,7 +342,7 @@ final class Worker: ObservableObject {
         }
         harness.send(message.merging(["today": Date().formatted(date: .complete, time: .omitted), "off": off ? name : "", "browsers": Self.browsers, "apps": Access().names, "log": Harness.keep() != 0]) { a, _ in a })
         (known, connection, asked, ignoreMovesUntil) = (true, talksTo, nil, agent == nil ? now() + 1 : 0)  // the hand that pressed Return or Continue still moves
-        (phase, doing, self.app, stepsAtStart, goesOnThere) = (.working, "Starting", app, steps, false)
+        (phase, doing, self.app, stepsAtStart, goesOnThere, stopEscapeAt) = (.working, "Starting", app, steps, false, nil)
         stayAwake()
         timer = timer ?? .scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
         let ticket = hands.ticket
@@ -471,6 +471,9 @@ final class Worker: ObservableObject {
         switch (phase, act) {
         case (.working, .moved): if now() > ignoreMovesUntil { pause(moved: true) }
         case (.working, .clicked) where overStop(): stop()
+        case (.working, .escaped):
+            stopEscapeAt = event.timestamp
+            stop()
         case (.asking, .clicked) where !overBar() && isForAnotherApp(event): break  // the question waits
         case (.asking, .clicked) where !overBar(), (.asking, .typed) where app?.isActive == true && !NSApp.windows.contains(where: \.isKeyWindow):  // what the question is about may be another thing now
             visit()
@@ -478,7 +481,7 @@ final class Worker: ObservableObject {
         case (.working, .clicked) where overBar(): break
         case (.paused, .clicked) where overBar(): stillSince = now()
         case (.working, .acted): pause(moved: steps == stepsAtStart)
-        case (.working, .typed), (.working, .clicked), (.working, .escaped), (.paused, .typed), (.paused, .clicked): pause(moved: false)
+        case (.working, .typed), (.working, .clicked), (.paused, .typed), (.paused, .clicked): pause(moved: false)
         case (.paused, .moved): stillSince = now()
         case (.paused, .acted):
             stillSince = now()
@@ -784,7 +787,7 @@ final class Worker: ObservableObject {
 
     func answer(_ yes: Bool, for request: Int, beganAt: Double = now(), mouse: Bool = false) {
         // A click or key that was on its way before the question appeared is no yes.
-        guard request == pendingQuestion, (!yes && !mouse) || min(beganAt, now()) > askedAt + 0.5 else { return }
+        guard request == pendingQuestion, (!yes && !mouse) || min(beganAt, now()) > askedAt + 1 else { return }
         if let host {
             guard yes, host.approve() else { return stop() }
             stayAwake()

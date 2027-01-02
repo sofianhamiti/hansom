@@ -181,7 +181,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.bar.open()
         desk.bar.clickElsewhere()
         try await desk.settle()
-        #expect(desk.bar.isVisible && desk.bar.frame.height == 32 && desk.worker.phase == .answer("42"))  // a pill: what it did can be seen
+        #expect(desk.bar.isVisible && desk.bar.frame.height == 56 && desk.worker.phase == .answer("42"))  // a pill: what it did can be seen
         desk.bar.open()
         try await desk.settle()
         #expect(desk.bar.frame.height > 60 && desk.editor != nil)
@@ -220,18 +220,17 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.worker.phase = .working  // for another assistant
         try await desk.settle()
         let compactHeight = desk.bar.frame.height
-        #expect(desk.editor == nil && !desk.bar.canBecomeKey && compactHeight <= 48)  // a pill
+        #expect(desk.editor == nil && !desk.bar.canBecomeKey && compactHeight == 56)  // a pill
         desk.worker.phase = .paused(goesOn: nil)
         try await desk.settle()
         #expect(desk.bar.frame.height > compactHeight)  // the words are there to send, and no Resume goes past them
-        let open = desk.bar.frame.height
         desk.bar.change()
         #expect(desk.editor?.string == "later")
         desk.press(53)
         desk.bar.sendEvent(NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: desk.bar.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53)!)
         try await desk.settle()
-        #expect(desk.worker.phase == .paused(goesOn: nil) && desk.bar.isVisible && !desk.bar.isKeyWindow && desk.bar.frame.height == open && desk.bar.model.text == "later")
+        #expect(desk.worker.phase == .stopped && desk.bar.isVisible && desk.bar.model.text == "later")
         desk.worker.phase = .asking("Press Delete?")
         desk.press(53)
         #expect(desk.worker.phase == .asking("Press Delete?"))  // that Esc is for the worker, which sees it in every app
@@ -614,7 +613,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.worker.askForDocumentAccess(window.session())
         let request = try #require(desk.worker.pendingQuestion)
         let early = now()
-        try await desk.settle(0.56)
+        try await desk.settle(1.06)
         try event(.leftMouseUp, at: now())
         #expect(activations == 1 && desk.worker.pendingQuestion == request)
         try event(.leftMouseDown, at: early)
@@ -635,7 +634,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         func measure(_ state: String, _ seconds: Double = 0.1) async throws {
             for _ in 0..<Int(seconds / 0.01) {
                 try await desk.settle(0.01)
-                heights[state, default: []].formUnion([desk.bar.frame.height, desk.bar.frame.width / 600 * 52])
+                heights[state, default: []].formUnion([desk.bar.frame.height, desk.bar.frame.width / 600 * 101])
             }
         }
         (desk.voice.says, desk.voice.slow) = (words, 0.15)
@@ -656,7 +655,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         try await measure("typed")
         desk.bar.model.text = ""
         try await measure("sent")
-        #expect(heights.values.allSatisfy { $0 == [52] }, "\(heights)")
+        #expect(heights.values.allSatisfy { $0 == [101] }, "\(heights)")
     }
 
     @Test func theLineUnderTheAnswerFeelsThePointerAlsoWithoutTheKeyboard() async throws {
@@ -705,7 +704,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         d.press(125)  // down, in the empty field
         try await d.settle(0.3)
         #expect(d.bar.lists && d.bar.model.earlier.map(\.id) == ids && d.bar.model.chosen == ids[0])
-        #expect(d.bar.frame.height < 420 && d.bar.frame.width == (side ? 340 : 600))
+        #expect(d.bar.frame.height < 420 && d.bar.frame.width == (side ? 371 : 600))
         #expect(try top() == 0)
 
         for _ in 0..<turns { d.press(125) }
@@ -780,65 +779,59 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         #expect(try files().isEmpty)
     }
 
-    @Test func theWorkingSpeakButtonOpensAndFinishesADraftAtTheSamePoint() async throws {
+    /// Click the small window, talk, read, send: the dark button is at one place, and a double-click never counts twice.
+    @Test func theDarkButtonChangesATaskFromOnePlace() async throws {
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain, saved = defaults.volatileDomain(forName: domain)
+        defaults.setVolatileDomain(saved.merging(["barPlace": "{0, 8}"]) { _, new in new }, forName: domain)
         let desk = Desk()
-        defer { desk.bar.orderOut(nil) }
-        desk.worker.setup.settings.talk = nil
+        defer { desk.bar.orderOut(nil); defaults.setVolatileDomain(saved, forName: domain) }
         desk.worker.known = true
         desk.voice.says = "Use the second document"
         desk.bar.ghost()
         desk.bar.show()
         desk.worker.phase = .working
         try await desk.settle(0.16)
-        let stop = desk.bar.dockStop
-        try #require(desk.bar.frame.contains(stop) && stop.width > 0)
-        let speak = CGPoint(x: stop.minX - 28, y: stop.midY)
-        desk.bar.pointer = { speak }
+        let small = desk.bar.frame, stop = desk.bar.dockStop, dark = CGPoint(x: stop.midX, y: stop.midY)
+        try #require(small.size == NSSize(width: 371, height: 56) && small.contains(stop) && stop.width == 34)
+        let words = CGPoint(x: small.minX + 90, y: small.midY)
+        desk.bar.pointer = { words }
         desk.worker.overBar = { true }
         #expect(!desk.worker.overStop())
         desk.worker.input.told(.clicked, try #require(CGEvent(source: nil)))
         #expect(desk.worker.phase == .working)  // The panel still owns this press.
-        try await desk.click(at: speak)
-        #expect(desk.voice.listening && desk.worker.phase == .paused(goesOn: nil))
-        try await desk.click(at: speak, count: 2)
+        try await desk.click(at: words)
+        #expect(desk.worker.phase == .paused(goesOn: nil) && desk.bar.model.opened && desk.editor != nil)
+        #expect(desk.bar.frame.maxX == small.maxX && desk.bar.frame.width == 600)
+        // The microphone is beside it: one click to talk, one when done.
+        let mic = CGPoint(x: dark.x - 42, y: dark.y)
+        try await desk.click(at: mic)
         #expect(desk.voice.listening && desk.voice.decodes == 0)
-        try await desk.click(at: speak)
+        try await desk.click(at: mic, count: 2)
+        try await desk.click(at: dark)  // nothing goes on while the microphone is on
+        #expect(desk.voice.listening && desk.voice.decodes == 0 && desk.worker.phase == .paused(goesOn: nil))
+        try await desk.click(at: mic)
         try await desk.settle(until: { !desk.voice.listening })
-        #expect(desk.bar.input == desk.voice.says && desk.worker.phase == .paused(goesOn: nil))
-        #expect(desk.editor?.string == desk.voice.says)
-        try await desk.click(at: speak, count: 2)  // The transcript appeared between clicks.
-        #expect(desk.bar.input == desk.voice.says && desk.worker.phase == .paused(goesOn: nil))
-        #expect(!desk.voice.listening && desk.voice.decodes == 1)
-        try await desk.click(at: speak)
+        #expect(desk.bar.input == desk.voice.says && desk.editor?.string == desk.voice.says && desk.worker.phase == .paused(goesOn: nil))
+        try await desk.click(at: dark, count: 2)  // The words appeared between the clicks.
+        #expect(desk.bar.input == desk.voice.says && desk.worker.phase == .paused(goesOn: nil) && desk.voice.decodes == 1)
+        try await desk.settle(0.5)
+        try await desk.click(at: dark)
         // The fixture has no configured model; only a fresh Send reaches this error.
-        guard case .problem = desk.worker.phase else { Issue.record("The primary button did not send the transcript"); return }
-        // A running task once again offers Speak under the same pointer.
-        desk.bar.model.text = ""
-        desk.worker.phase = .working
-        try await desk.settle()
-        try await desk.click(at: speak, count: 2)
-        #expect(desk.worker.phase == .working && !desk.voice.listening)
+        guard case .problem = desk.worker.phase else { Issue.record("The dark button did not send the words"); return }
     }
 
-    @Test func aRepeatedClickOnTheRecordingCornerCannotStopTheTask() async throws {
+    @Test func escapeDropsARecordingAndKeepsTheDraftAndTheTask() async throws {
         let desk = Desk()
         defer { desk.bar.orderOut(nil) }
         desk.bar.ghost()
         desk.bar.show()
         desk.worker.phase = .working
-        try await desk.settle(0.16)
-        let stop = desk.bar.dockStop
-        try #require(desk.bar.frame.contains(stop) && stop.width > 0)
-        let corner = CGPoint(x: stop.midX, y: stop.midY)
         desk.bar.model.text = "Earlier draft"
         desk.bar.listen()
         try await desk.settle()
-        try await desk.click(at: corner)
-        #expect(!desk.voice.listening && desk.bar.input == "Earlier draft" && desk.worker.phase == .paused(goesOn: nil))
-        try await desk.click(at: corner, count: 2)
-        #expect(desk.worker.phase == .paused(goesOn: nil))
-        try await desk.click(at: corner)
-        #expect(desk.worker.phase == .stopped && desk.bar.input == "Earlier draft")
+        desk.press(53)
+        try await desk.settle()
+        #expect(!desk.voice.listening && desk.voice.decodes == 0 && desk.bar.input == "Earlier draft" && desk.worker.phase == .paused(goesOn: nil))
     }
 
     /// A real click at the same screen point stops a paused task, whichever corner holds the bar.
@@ -860,8 +853,8 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 d.worker.phase = .working
                 try await d.settle(0.16)
                 let frame = d.bar.frame, stop = d.bar.dockStop, point = NSPoint(x: stop.midX, y: stop.midY)
-                #expect(frame.width <= 136 && frame.height <= 120 && frame.contains(stop))
-                #expect(stop.width >= 44 && stop.height >= 24)
+                #expect(frame.width == 371 && frame.height <= 120 && frame.contains(stop))
+                #expect(stop.width == 34 && stop.height == 34)
                 #expect(right ? frame.maxX == free.maxX - 8 : frame.minX == free.minX + 8)
                 #expect(top ? frame.maxY == free.maxY - 8 : frame.minY == free.minY + 8)
                 d.bar.pointer = { NSPoint(x: stop.minX - 2, y: point.y) }
@@ -876,33 +869,31 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 d.worker.doing = "Pressing a button with a name much longer than what fits at the side of the screen"
                 try await d.settle()
                 let long = d.bar.frame.size
-                #expect(long.height > frame.height && d.bar.dockStop == stop && d.worker.overStop())
-                var paused = NSRect.zero
+                #expect(long == frame.size && d.bar.dockStop == stop && d.worker.overStop())
                 for goesOn in [nil, 3] {
                     d.worker.phase = .paused(goesOn: goesOn)
                     try await d.settle()
-                    paused = d.bar.frame
-                    #expect(d.bar.dockStop == stop && d.worker.overStop())
-                    if goesOn == nil { #expect(paused.height > frame.height) }
+                    #expect(d.bar.frame == frame)
                 }
-                // The direct entry occupies the row next to the anchored controls.
-                let changeY = top ? stop.minY - 12 : stop.maxY + 12
-                try await d.click(at: NSPoint(x: paused.midX, y: changeY))
+                #expect(d.bar.dockStop == stop)
+                try await d.click(at: NSPoint(x: frame.minX + 90, y: frame.midY))
                 #expect(d.worker.phase == .paused(goesOn: nil) && d.bar.model.opened && d.editor != nil)
-                d.bar.leave() // Fold the editor to test the docked Stop button at the same point.
+                #expect(top ? d.bar.frame.maxY == frame.maxY : d.bar.frame.minY == frame.minY)
+                d.bar.leave()
                 d.bar.ghost()
+                d.worker.phase = .paused(goesOn: 3)
                 try await d.settle()
-                #expect(d.bar.dockStop == stop && d.worker.phase == .paused(goesOn: nil))
+                #expect(d.bar.frame == frame && d.bar.dockStop == stop)
                 try await d.click(at: point)
                 #expect(d.worker.phase == .stopped)
                 if ProcessInfo.processInfo.environment["HANSOM_DOCK_MEASURE"] != nil {
-                    print("dock right=\(right) top=\(top) working=\(frame) wait=\(waiting) long=\(long) paused=\(paused) Stop=\(stop) click=\(point)")
+                    print("dock right=\(right) top=\(top) working=\(frame) wait=\(waiting) long=\(long) Stop=\(stop) click=\(point)")
                 }
             }
         }
     }
 
-    @Test func atASideThePillStandsUprightAndAClickOpensIt() async throws {
+    @Test func atASideAClickOpensTheSmallWindow() async throws {
         let d = Desk(), free = NSScreen.withPointer.visibleFrame
         d.bar.open()
         d.end("Done.")
@@ -924,18 +915,18 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
             d.bar.open()
             try await d.settle()
             try await drop(right ? free.maxX - d.bar.frame.width + 40 : free.minX - 40, free.midY, by: NSPoint(x: 200, y: 24))  // the empty field
-            #expect(d.bar.model.side && d.editor != nil && d.bar.frame.width == 340 && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8))
+            #expect(d.bar.model.side && d.editor != nil && d.bar.frame.width == 371 && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8))
             d.bar.clickElsewhere()
             try await d.settle(0.3)
-            #expect(d.bar.frame.size == NSSize(width: 44, height: 71) && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8), "\(d.bar.frame)")
+            #expect(d.bar.frame.size == NSSize(width: 371, height: 56) && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8), "\(d.bar.frame)")
             d.bar.open()
             try await d.settle(0.3)
-            #expect(d.bar.frame.width == 340 && !d.bar.model.folded)
+            #expect(d.bar.frame.width == 371 && !d.bar.model.folded)
         }
         d.bar.clickElsewhere()
         try await d.settle(0.3)
         try await drop(free.midX, free.midY)
-        #expect(!d.bar.model.side && d.bar.frame.size == NSSize(width: 430, height: 32), "\(d.bar.frame)")
+        #expect(!d.bar.model.side && d.bar.frame.size == NSSize(width: 371, height: 56), "\(d.bar.frame)")
         for corner in [NSPoint(x: free.maxX, y: free.minY - 20), NSPoint(x: free.minX - 20, y: free.maxY)] {  // never out of the screen, open or not
             try await drop(corner.x, corner.y)
             #expect(free.contains(d.bar.frame))

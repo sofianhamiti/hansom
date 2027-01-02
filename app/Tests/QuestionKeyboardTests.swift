@@ -95,29 +95,26 @@ import Testing
         #expect(worker.phase == .stopped)
     }
 
-    @Test func aPressedEscapeKeepsItsOriginalAction() {
+    /// Esc stops the task, with the field open or not and wherever the bar is; what was typed stays. The next one closes it.
+    @Test(arguments: [false, true], [false, true]) func escapeStopsAndThenCloses(opened: Bool, side: Bool) {
         let (bar, worker) = panel()
-        worker.phase = .paused(goesOn: nil)
+        (bar.model.side, worker.phase) = (side, .paused(goesOn: nil))
         bar.makeKey()
-        for opened in [true, false] {
-            bar.model.opened = opened
-            deliver(53, .keyDown, to: bar, input: worker.input)
-            bar.model.opened = !opened
-            deliver(53, .keyUp, to: bar, input: worker.input)
-            #expect(worker.phase == .paused(goesOn: nil) && bar.model.opened == !opened && bar.isKeyWindow)
-        }
+        (bar.model.opened, bar.model.text) = (opened, opened ? "Keep this draft" : "")
+        deliver(53, .keyDown, to: bar, input: worker.input)
+        #expect(worker.phase == .paused(goesOn: nil))  // the whole press counts
+        deliver(53, .keyUp, to: bar, input: worker.input)
+        #expect(worker.phase == .stopped && bar.isVisible && bar.model.text == (opened ? "Keep this draft" : ""))
+        deliver(53, .keyDown, to: bar, input: worker.input)
+        #expect(!bar.isVisible && bar.model.text == (opened ? "Keep this draft" : ""))
     }
 
-    @Test func theNarrowPauseKeepsTheGlobalDoubleEscape() throws {
+    /// While it works in front, one Esc in any app is enough.
+    @Test func oneEscapeStopsWhatItIsDoing() throws {
         let (bar, worker) = panel()
-        bar.model.side = true
-        worker.phase = .paused(goesOn: nil)
-        bar.makeKey()
-        deliver(53, .keyDown, to: bar, input: worker.input)
-        deliver(53, .keyUp, to: bar, input: worker.input)
-        #expect(worker.phase == .paused(goesOn: nil) && bar.isKeyWindow)
-        deliver(53, .keyDown, to: bar, input: worker.input)
-        #expect(worker.phase == .stopped)
+        worker.phase = .working
+        worker.input.told(.escaped, try #require(CGEvent(source: nil)))
+        #expect(worker.phase == .stopped && bar.isVisible)
     }
 
     @Test func anotherApplicationsReturnAndQuickEscapesStayOnTheGlobalPath() throws {
@@ -161,17 +158,12 @@ import Testing
             #expect(bar.continues == 1 && worker.phase == .paused(goesOn: nil) && bar.model.opened, "After marked key \(key)")
             editor.unmarkText()
         }
+        // Nothing goes on without words that were not sent.
         bar.model.text = "Keep this draft"
-        press(53)
-        #expect(worker.phase == .paused(goesOn: nil) && bar.model.opened && !bar.isKeyWindow && bar.model.text == "Keep this draft")
-        // Words that were not sent stay in view, and nothing goes on without them.
-        bar.makeKey()
         bar.makeFirstResponder(nil)
         bar.model.opened = false
         press(36)
         #expect(bar.continues == 1 && worker.phase == .paused(goesOn: nil) && bar.model.text == "Keep this draft")
-        press(53)
-        #expect(worker.phase == .paused(goesOn: nil) && !bar.isKeyWindow && bar.model.text == "Keep this draft")
         bar.open()
         for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
         bar.front = { .current }
@@ -179,18 +171,9 @@ import Testing
         // This fixture has no configured model. Only sending the draft reaches this error.
         guard case .problem = worker.phase else { Issue.record("Return did not send the correction"); return }
         #expect(bar.continues == 1)
-        worker.phase = .paused(goesOn: nil)
-        bar.model.text = ""
-        bar.open()
-        for _ in 0..<40 where (bar.firstResponder as? Field.Words)?.string != "" { try await Task.sleep(for: .milliseconds(10)) }
-        press(53)
-        #expect(worker.phase == .paused(goesOn: nil) && !bar.model.opened && !bar.isKeyWindow)
-        bar.makeKey()
-        press(53)
-        #expect(worker.phase == .stopped)
     }
 
-    @Test func aRequiredCorrectionCanBeFoldedButCannotResumeEmpty() async throws {
+    @Test func aRequiredCorrectionCannotResumeEmpty() async throws {
         let (bar, worker) = panel()
         worker.phase = .paused(goesOn: nil)
         worker.pauseForPointClarification()
@@ -198,11 +181,9 @@ import Testing
         for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
         let editor = try #require(bar.firstResponder as? Field.Words)
         #expect(worker.correctionProblem != nil && editor.string.isEmpty)
-        for key: UInt16 in [36, 53] {
-            deliver(key, .keyDown, to: bar, input: worker.input)
-            deliver(key, .keyUp, to: bar, input: worker.input)
-        }
-        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil) && !bar.model.opened && worker.correctionProblem != nil)
+        deliver(36, .keyDown, to: bar, input: worker.input)
+        deliver(36, .keyUp, to: bar, input: worker.input)
+        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil) && worker.correctionProblem != nil)
     }
 
     @Test func openArmsOnlyTheQuestionItSelected() throws {
@@ -430,7 +411,7 @@ import Testing
         worker.askForDocumentAccess(session)
         let request = try #require(worker.pendingQuestion)
         store.set(false, forKey: "hostControl")
-        try await Task.sleep(for: .milliseconds(550))
+        try await Task.sleep(for: .milliseconds(1050))
         bar.answerButton(true, for: request) // Direct activation, without a mouse event.
         #expect(worker.phase == .stopped && session.ended && window.reads == 0)
     }
@@ -451,7 +432,7 @@ import Testing
         app.released(keys)
         #expect(bar.focusedQuestion == request)
         let early = now()
-        try await Task.sleep(for: .milliseconds(550))
+        try await Task.sleep(for: .milliseconds(1050))
         // A queued key-down or mouse gesture keeps the age of its start.
         #expect(bar.reviewKey(36, flags: [], repeat: false, time: early, physical: true))
         #expect(bar.reviewKey(36, flags: [], repeat: false, time: now(), physical: true, released: true))

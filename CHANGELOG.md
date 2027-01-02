@@ -6,12 +6,13 @@ What is new in each version of Hansom, the newest first. Versions that were neve
 
 ## [0.1.35](https://github.com/sofianhamiti/hansom/releases/tag/v0.1.35) - 2027-01-02
 
-- **A simpler window.** Speak, Done and Send are one button in one place, and the corner is Stop while Hansom works. Everything else is under •••.
-- **See your words before they go.** Finish speaking and the text appears in the field. Nothing sends itself any more.
-- **Change a task while it runs.** Click Speak or type. Hansom waits until you send the change.
+- **A simpler window.** One dark button is always the next step: talk, send, stop or go on. Everything else is under •••. While Hansom works, the window shrinks to what he is doing.
+- **See your words before they go.** Click the microphone, talk, and click it again. The text appears in the window, and nothing sends itself any more.
+- **Change a task while it runs.** Click the small window and say or type it. Hansom waits until you send the change.
+- **Esc stops.** One press stops the task, and the next one closes the window.
 - **Cleaner answers.** Plain sentences, with a link where you may want to check. No more numbers and no list of quotes.
 - **Answer a question from the keyboard.** When Hansom has the keyboard, Return is Yes and Escape is No. While you type in another app, Return stays there.
-- **Save once.** Hansom presses Save once, then checks whether it worked and tells you. Before it presses the same Save again with nothing changed, it asks.
+- **Save once.** Hansom presses Save once, then checks whether it worked and tells you. It asks before most repeats of the same Save with nothing changed.
 
 ## [0.1.34](https://github.com/sofianhamiti/hansom/releases/tag/v0.1.34) - 2027-01-01
 

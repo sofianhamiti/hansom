@@ -41,12 +41,12 @@ For LiteLLM or any other gateway that speaks OpenAI's chat format, choose **Othe
 
 <table>
 <tr><td><b>Start</b></td><td><kbd>⌥</kbd> <kbd>Space</kbd>, or click the bow tie in the menu bar</td></tr>
-<tr><td><b>Talk</b></td><td>Click Speak, say it, then click Done. Your words appear in the field: fix them if you need to, then click Send or press Return. New setups can also hold the Hansom shortcut to talk. The first time, Hansom asks to set up voice.</td></tr>
+<tr><td><b>Talk</b></td><td>Click the microphone, say it, and click it again when you’re done. Your words appear: fix them if you need to, then click the arrow or press Return. New setups can also hold the Hansom shortcut to talk. The first time, Hansom asks to set up voice.</td></tr>
 <tr><td><b>Answer a confirmation</b></td><td>Click Yes or No. With the question focused, press Return for Yes or Esc for No. From another app, use the Open Hansom shortcut to focus the question.</td></tr>
-<tr><td><b>Change a task</b></td><td>While Hansom works, click Speak or the line “Add an instruction…”. He waits until you send the change. To go on without one, click Resume.</td></tr>
-<tr><td><b>Point</b></td><td>Click Point, drag around what you want to ask about, and release. Click the preview to adjust it. Type or speak your question. Choose Hansom, ChatGPT, Claude or Google AI Mode beside the preview. For a web chat, Hansom tries to fill the message box. Check the picture and question there, then press Return to send. If the site cannot accept the handoff, use Copy Image to paste it yourself. Hansom can answer from the picture or look things up in your browser. The same menu offers Google Lens and Copy Image.</td></tr>
+<tr><td><b>Change a task</b></td><td>While Hansom works his window is small. Click it, then say or type the change. He waits until you send it. To go on without one, click the play button.</td></tr>
+<tr><td><b>Point</b></td><td>Click ••• and choose <b>Point at Something</b>. Drag around what you want to ask about, and release. Click the preview to adjust it. Type or speak your question. Choose Hansom, ChatGPT, Claude or Google AI Mode beside the preview. For a web chat, Hansom tries to fill the message box. Check the picture and question there, then press Return to send. If the site cannot accept the handoff, use Copy Image to paste it yourself. Hansom can answer from the picture or look things up in your browser. The same menu offers Google Lens and Copy Image.</td></tr>
 <tr><td><b>Pause</b></td><td>Move the mouse, click or type. When it works behind your windows: go to its app</td></tr>
-<tr><td><b>Resume or stop</b></td><td>On the focused pause controls, Return resumes and Esc stops when the buttons show those keys. In the editor, Esc gives the keyboard back to your app; your words stay in view. From another app, press Esc twice quickly to stop.</td></tr>
+<tr><td><b>Resume or stop</b></td><td>Press Esc or click the square to stop. Esc again closes the window. When he works behind your windows, press Esc twice quickly. When a task is paused, Return goes on.</td></tr>
 <tr><td><b>Usage</b></td><td>Right-click the bow tie: time saved, tasks, cost and what went wrong. Under each answer you can say if it was good</td></tr>
 </table>
 
