@@ -59,7 +59,7 @@ struct PointedItemTests {
         #expect(selected([picker, overlay, target], 2) == 2)
         #expect(selected([picker, overlay, target], 0) == 2)
         #expect(selected([picker, overlay, window(321, 4), target], 3) == 2)
-        #expect(selected([picker, window(321, 4, layer), target], 3) == 4)
+        #expect(selected([picker, window(.max, 4, layer), target], 3) == 4)  // no real process, or it could be the Dock
         #expect(selected([window(321, 1), overlay, target], 3) == 1)
     }
 
