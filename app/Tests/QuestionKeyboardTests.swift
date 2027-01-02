@@ -36,6 +36,86 @@ import Testing
         bar.sendEvent(NSEvent(cgEvent: cg)!)
     }
 
+    @Test func pausedKeysRequireAFreshPressOnTheFocusedPanel() throws {
+        let (bar, worker) = panel()
+        worker.phase = .paused(goesOn: nil)
+        let began = try #require(worker.pauseBeganAt)
+        func down(_ code: UInt16, time: Double = ProcessInfo.processInfo.systemUptime,
+                  window: Int? = nil, repeating: Bool = false) {
+            bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: time, windowNumber: window ?? bar.windowNumber, context: nil,
+                characters: code == 53 ? "\u{1B}" : "\r", charactersIgnoringModifiers: "",
+                isARepeat: repeating, keyCode: code)!)
+        }
+        down(36)
+        bar.makeKey()
+        down(36, window: 0)
+        down(36, time: began - 1)
+        down(36, repeating: true)
+        down(53, repeating: true)
+        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil))
+        down(36)
+        #expect(bar.continues == 1)
+        down(53)
+        #expect(worker.phase == .stopped)
+    }
+
+    @Test func anotherApplicationsReturnAndQuickEscapesStayOnTheGlobalPath() throws {
+        let (bar, worker) = panel()
+        worker.phase = .paused(goesOn: nil)
+        bar.makeKey()
+        var acts = [UserInput.Act]()
+        worker.input.told = { act, _ in acts.append(act) }
+        func elsewhere(_ code: CGKeyCode) throws {
+            let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+            key.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()) + 1)
+            worker.input.receive(.keyDown, key)
+        }
+        try elsewhere(36) // A foreign target PID wins even before the panel resigns key.
+        bar.clickElsewhere()
+        worker.phase = .working
+        try elsewhere(53)
+        worker.phase = .paused(goesOn: nil)
+        try elsewhere(53)
+        #expect(acts == [.typed, .escaped, .escapedTwice])
+        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil))
+    }
+
+    @Test func pausedEditorKeepsDraftAndCompositionKeys() async throws {
+        let (bar, worker) = panel()
+        worker.phase = .paused(goesOn: nil)
+        bar.open()
+        for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
+        let editor = try #require(bar.firstResponder as? Field.Words)
+        let press = { (key: UInt16) in self.deliver(key, .keyDown, to: bar, input: worker.input) }
+        press(36)
+        #expect(bar.continues == 1 && worker.phase == .paused(goesOn: nil))
+        for key: UInt16 in [36, 53] {
+            editor.setMarkedText("é", selectedRange: NSRange(location: 1, length: 0),
+                                 replacementRange: NSRange(location: NSNotFound, length: 0))
+            #expect(editor.hasMarkedText() && bar.firstResponder === editor && bar.model.opened, "Before marked key \(key)")
+            press(key)
+            #expect(bar.continues == 1 && worker.phase == .paused(goesOn: nil) && bar.model.opened, "After marked key \(key)")
+            editor.unmarkText()
+        }
+        bar.model.text = "Keep this draft"
+        press(53)
+        #expect(worker.phase == .paused(goesOn: nil) && !bar.model.opened && bar.model.text == "Keep this draft")
+        bar.open()
+        for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
+        bar.front = { .current }
+        press(36)
+        // This fixture has no configured model. Only sending the draft reaches this error.
+        guard case .problem = worker.phase else { Issue.record("Return did not send the correction"); return }
+        #expect(bar.continues == 1)
+        worker.phase = .paused(goesOn: nil)
+        bar.model.text = ""
+        bar.open()
+        for _ in 0..<40 where (bar.firstResponder as? Field.Words)?.string != "" { try await Task.sleep(for: .milliseconds(10)) }
+        press(53)
+        #expect(worker.phase == .stopped)
+    }
+
     @Test func openArmsOnlyTheQuestionItSelected() throws {
         let (bar, worker) = panel()
         worker.phase = .asking("Proceed?")
@@ -246,7 +326,7 @@ import Testing
         #expect(!bar.reviewKey(36, flags: [], repeat: false, time: .greatestFiniteMagnitude, physical: true))
         bar.review(request)
         bar.voice.listen()
-        #expect(!worker.input.questionKey(escape))
+        #expect(!worker.input.panelKey(escape))
         bar.voice.cancel()
     }
 

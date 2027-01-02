@@ -14,6 +14,7 @@ class Bar: NSPanel, NSWindowDelegate {
         @Published var opened = false
         /// The visible question that owns the panel's keyboard.
         @Published var reviewedQuestion: Int?
+        @Published var hasKeyboard = false
         @Published var reviewShortcut: Shortcut?
         /// The talk key is down.
         @Published var held = false
@@ -96,9 +97,9 @@ class Bar: NSPanel, NSWindowDelegate {
         Hands.clickThrough.insert(windowNumber)
         worker.overBar = { [weak self] in self.map { $0.isVisible && $0.frame.contains(NSEvent.mouseLocation) } ?? false }
         worker.composing = { [weak self] in self?.composes ?? false }
-        worker.input.questionKey = { [weak self] event in
-            guard let self, focusedQuestion != nil, let key = NSEvent(cgEvent: event),
-                  Self.isAnswerKey(key.keyCode, key.modifierFlags) else { return false }
+        worker.input.panelKey = { [weak self] event in
+            guard let self, focusedQuestion != nil || ownsPausedKeyboard, let key = NSEvent(cgEvent: event),
+                  Self.isPlainDecisionKey(key.keyCode, key.modifierFlags) else { return false }
             let target = event.getIntegerValueField(.eventTargetUnixProcessID)
             return target == 0 || target == getpid()
         }
@@ -175,7 +176,38 @@ class Bar: NSPanel, NSWindowDelegate {
         return request
     }
 
-    private static func isAnswerKey(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+    // The global input observer leaves these keys to this panel, including IME composition.
+    private var ownsPausedKeyboard: Bool {
+        worker.pauseBeganAt != nil && isVisible && isKeyWindow &&
+            (firstResponder === self || editor != nil) && !worker.pointing.active && !voice.listening && !model.held
+    }
+
+    fileprivate var pauseKeyHints: Bool {
+        model.hasKeyboard && ownsPausedKeyboard && (!model.opened || model.text.isEmpty && editor?.string.isEmpty != false) &&
+            worker.correctionProblem == nil && model.redirect == nil && !model.unheard && editor?.hasMarkedText() != true
+    }
+
+    private func pausedKey(_ e: NSEvent) -> Bool {
+        guard worker.pauseBeganAt != nil, Self.isPlainDecisionKey(e.keyCode, e.modifierFlags) else { return false }
+        guard e.windowNumber == windowNumber, isKeyWindow else { return true }
+        guard ownsPausedKeyboard, model.redirect == nil, !model.unheard else { return false }
+        guard !e.isARepeat, let began = worker.pauseBeganAt, e.timestamp > began else { return true }
+        if let editor, editor.hasMarkedText() {
+            if e.keyCode == 53 { editor.inputContext?.discardMarkedText() }
+            else { editor.keyDown(with: e) }
+        } else if model.opened && (!model.text.isEmpty || editor?.string.isEmpty == false) {
+            return false // The field sends its correction. Escape folds it and keeps the draft.
+        } else if e.keyCode == 53 {
+            worker.stop()
+        } else {
+            continueTask()
+        }
+        return true
+    }
+
+    func continueTask() { worker.goOn() }
+
+    private static func isPlainDecisionKey(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
         [36, 76, 53].contains(key) && flags.isDisjoint(with: [.command, .option, .control, .shift, .function])
     }
 
@@ -225,7 +257,7 @@ class Bar: NSPanel, NSWindowDelegate {
         guard let request = model.reviewedQuestion else { return false }
         guard request == worker.pendingQuestion else { return true }
         guard focusedQuestion == request else { return false }
-        guard Self.isAnswerKey(key, flags) else {
+        guard Self.isPlainDecisionKey(key, flags) else {
             answerPress = nil
             if [36, 76, 53].contains(key) { return true } // still holding Open's modifier
             if !released {
@@ -658,7 +690,7 @@ class Bar: NSPanel, NSWindowDelegate {
             return
         }
         let text = model.words
-        if text.isEmpty { return worker.goOn() }
+        if text.isEmpty { return continueTask() }
         guard let app = front() else { return }
         (model.text, sent) = ("", worker.busy && !sent.isEmpty ? sent + "\n" + text : text)
         let changes = worker.busy && worker.known
@@ -1041,11 +1073,13 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ n: Notification) {
+        model.hasKeyboard = true
         if picker.givingBack, worker.pointing.item != nil { typeHere() }
     }
 
     /// An empty bar goes away when the user goes elsewhere, or is a pill again; what they typed or said is kept.
     func windowDidResignKey(_ n: Notification) {
+        model.hasKeyboard = false
         if model.reviewedQuestion != nil { model.reviewedQuestion = nil }
         guard !picker.givingBack else { return }
         leftAt = Date()
@@ -1073,6 +1107,7 @@ class Bar: NSPanel, NSWindowDelegate {
             if reviewKey(e.keyCode, flags: e.modifierFlags, repeat: !released && e.isARepeat,
                          time: e.timestamp, physical: physical, source: source, released: released, edit: e) { return }
         }
+        if e.type == .keyDown, pausedKey(e) { return }
         // Whatever the user does now, they decide: Return and Send still send.
         if [.keyDown, .leftMouseDown, .rightMouseDown].contains(e.type) { calm() }
         // The second click on Stop is not for the New Task that has come there.
@@ -1200,7 +1235,7 @@ struct BarView: View {
             docked(paused: true) {
                 if goesOn != nil { step(says, lines: 1, pale: true) } else if let at { step(at, lines: 2, pale: true).help(at) }
                 Button(action: bar.change) { Text("Change…").frame(maxWidth: .infinity) }.buttonStyle(Filled(quiet: true, wide: true))
-                Button(action: worker.goOn) { Text("Continue").frame(maxWidth: .infinity) }.buttonStyle(Filled(wide: true))
+                Button(action: bar.continueTask) { Text(bar.pauseKeyHints ? "Continue  ↩" : "Continue").frame(maxWidth: .infinity) }.buttonStyle(Filled(wide: true))
             }
         } else {
             small {
@@ -1211,8 +1246,8 @@ struct BarView: View {
                 }
                 Spacer(minLength: 0)
                 Button("Change…", action: bar.change).buttonStyle(Filled(quiet: true))
-                Button("Continue", action: worker.goOn).buttonStyle(Filled())
-                Button("Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
+                Button(bar.pauseKeyHints ? "Continue  ↩" : "Continue", action: bar.continueTask).buttonStyle(Filled())
+                Button(bar.pauseKeyHints ? "Stop  Esc" : "Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
             }
         }
     }
@@ -1232,7 +1267,7 @@ struct BarView: View {
         let row = HStack(spacing: 0) {
             if paused { step("Paused", lines: 1).fixedSize() } else { time.minimumScaleFactor(0.8) }
             Spacer(minLength: 0)
-            Button("Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
+            Button(bar.pauseKeyHints ? "Stop  Esc" : "Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("taskDock")) }) { bar.stopInDock = $0 }
         }.lineLimit(1)
         return VStack(alignment: .leading, spacing: 4) {
@@ -1458,8 +1493,8 @@ struct BarView: View {
         case .stopped: if let earlier = worker.earlier { answer(earlier) } else { row("Stopped.") {} }  // also when the request is back in the field
         case .paused:
             row(waits) {
-                Button(bar.inputWords.isEmpty && !voice.listening ? "Continue" : "Send") { voice.listening ? bar.heard(start: true) : bar.send() }.buttonStyle(Filled()).disabled(worker.pointing.pending != nil || worker.correctionProblem != nil && bar.inputWords.isEmpty)
-                Button("Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
+                Button(bar.inputWords.isEmpty && !voice.listening ? (bar.pauseKeyHints ? "Continue  ↩" : "Continue") : "Send") { voice.listening ? bar.heard(start: true) : bar.send() }.buttonStyle(Filled()).disabled(worker.pointing.pending != nil || worker.correctionProblem != nil && bar.inputWords.isEmpty)
+                Button(bar.pauseKeyHints ? "Stop  Esc" : "Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
             }
         case .asking(let words):
             if let request = worker.pendingQuestion {

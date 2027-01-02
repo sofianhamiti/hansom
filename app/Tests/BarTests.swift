@@ -17,6 +17,8 @@ final class HiddenBar: Bar {
         super.orderFrontRegardless()
     }
     override func makeKey() { key = shown && canBecomeKey }
+    private(set) var continues = 0
+    override func continueTask() { continues += 1; super.continueTask() }
     var delaysEditor = false
     override func typeHere() { if !delaysEditor { super.typeHere() } }
     override func hideWindow(_ sender: Any?) {
@@ -73,7 +75,7 @@ final class FakeVoice: Voice {
     var editor: NSTextView? { bar.firstResponder as? NSTextView }
     func type(_ text: String) { editor?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
     func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], _ text: String = "") {
-        bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+        bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
     }
     /// The harness says that the task is over.
     func end(_ text: String, ok: Bool = true) {
@@ -789,7 +791,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 let changeY = top ? paused.minY + 9 + 24 + 4 + 12 : stop.maxY + 4 + 24 + 4 + 12
                 try await click(at: NSPoint(x: paused.midX, y: changeY))
                 #expect(d.worker.phase == .paused(goesOn: nil) && d.bar.model.opened && d.editor != nil)
-                d.press(53)
+                d.bar.leave() // Fold the editor to test the docked Stop button at the same point.
                 d.bar.ghost()
                 try await d.settle()
                 #expect(d.bar.dockStop == stop && d.worker.phase == .paused(goesOn: nil))

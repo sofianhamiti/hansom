@@ -9,8 +9,8 @@ final class UserInput {
     var told: (Act, CGEvent) -> Void = { _, _ in }
     /// Hansom's own shortcuts.
     var ours: () -> [Shortcut?] = { [] }
-    /// The question panel handles its own Return and Escape in AppKit.
-    var questionKey: (CGEvent) -> Bool = { _ in false }
+    /// The focused question or paused panel handles its own Return and Escape in AppKit.
+    var panelKey: (CGEvent) -> Bool = { _ in false }
     /// The pointer moved, by the user's hand or by Hansom.
     var pointed: (_ byUser: Bool) -> Void = { _ in }
     private var tap: CFMachPort?
@@ -95,7 +95,7 @@ final class UserInput {
         if type == .mouseMoved { pointed(byUser) }
         if type == .mouseMoved || type == .leftMouseDown, !byUser { rule.jumped() }
         if byUser { noteSwitch(type, event) }
-        if byUser, type == .keyDown, questionKey(event) {
+        if byUser, type == .keyDown, panelKey(event) {
             rule.clearEscape()
             return
         }

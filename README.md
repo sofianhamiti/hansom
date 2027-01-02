@@ -46,7 +46,7 @@ For LiteLLM or any other gateway that speaks OpenAI's chat format, choose **Othe
 <tr><td><b>Correct a task</b></td><td>Hold the talk key while Hansom works, say the change and let go. The bar shows your words for 2 seconds, then Hansom goes on with them. Keep the pointer on the bar to take longer. Type to edit them, press Return to send them at once, or press Esc to keep the task paused.</td></tr>
 <tr><td><b>Point</b></td><td>Click the crosshair, drag around what you want to ask about, and release. Click the preview to adjust it. Type or speak your question. Choose Hansom, ChatGPT, Claude or Google AI Mode beside the preview. For a web chat, Hansom tries to fill the message box. Check the picture and question there, then press Return to send. If the site cannot accept the handoff, use Copy Image to paste it yourself. Hansom can answer from the picture or look things up in your browser. The same menu offers Google Lens and Copy Image.</td></tr>
 <tr><td><b>Pause</b></td><td>Move the mouse, click or type. When it works behind your windows: go to its app</td></tr>
-<tr><td><b>Stop</b></td><td>Press <kbd>Esc</kbd> twice</td></tr>
+<tr><td><b>Continue or stop</b></td><td>With the paused panel focused and its field empty, press <kbd>Return</kbd> to continue or <kbd>Esc</kbd> to stop. If you typed a correction, Return sends it and Esc keeps it as a draft. From another app, press Esc twice quickly to stop.</td></tr>
 <tr><td><b>Usage</b></td><td>Right-click the bow tie: time saved, tasks, cost and what went wrong. Under each answer you can say if it was good</td></tr>
 </table>
 

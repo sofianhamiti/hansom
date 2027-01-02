@@ -25,7 +25,7 @@ extension BarTests {
         func settle(_ seconds: Double = 0.08) async throws { try await Task.sleep(for: .seconds(seconds)) }
         func until(_ met: () -> Bool) async throws { for _ in 0..<400 where !met() { try await settle(0.01) } }
         func press(_ code: UInt16, _ text: String = "") {
-            bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+            bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
         }
         /// Held, spoken and let go, until the seconds count.
         func speak() async throws {

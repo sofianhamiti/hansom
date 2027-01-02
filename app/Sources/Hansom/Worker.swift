@@ -16,8 +16,14 @@ final class Worker: ObservableObject {
     enum Fix: Equatable { case page(SettingsView.Page), allow(String) }
 
     @Published var phase = Phase.idle {
-        didSet { if case .asking = phase { questionNumber += 1 } }
+        didSet {
+            if case .asking = phase { questionNumber += 1 }
+            if case .paused = phase {
+                if pauseBeganAt == nil { pauseBeganAt = ProcessInfo.processInfo.systemUptime }
+            } else { pauseBeganAt = nil }
+        }
     }
+    private(set) var pauseBeganAt: Double?
     // Even identical wording, or a reused harness id, needs a new review.
     private var questionNumber = 0
     var pendingQuestion: Int? { if case .asking = phase { questionNumber } else { nil } }
