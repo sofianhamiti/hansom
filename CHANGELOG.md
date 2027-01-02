@@ -6,8 +6,11 @@ What is new in each version of Hansom, the newest first. Versions that were neve
 
 ## [0.1.35](https://github.com/sofianhamiti/hansom/releases/tag/v0.1.35) - 2027-01-02
 
-- **Speak, then edit.** The microphone indicator follows your voice while you talk. Release the talk key to see one editable transcript.
-- **Answer a question from the keyboard.** Press Return for Yes or Escape for No when the question has keyboard focus. From another app, use the Open Hansom shortcut to focus it. On a focused, paused task with an empty field, Return continues and Escape stops.
+- **A simpler window.** Speak, Done and Send are one button in one place, and the corner is Stop while Hansom works. Everything else is under •••.
+- **See your words before they go.** Finish speaking and the text appears in the field. Nothing sends itself any more.
+- **Change a task while it runs.** Click Speak or type. Hansom waits until you send the change.
+- **Cleaner answers.** The answer comes first. Its quotes and links are behind Sources.
+- **Answer a question from the keyboard.** When Hansom has the keyboard, Return is Yes and Escape is No. While you type in another app, Return stays there.
 - **See what Hansom submitted.** On supported browser forms, Hansom names the Save it pressed and shows the edits it could verify. It skips an unchanged repeat during the task and asks before sending a correction. [See which forms we tested](https://github.com/sofianhamiti/hansom/blob/v0.1.35/workflows/README.md).
 
 ## [0.1.34](https://github.com/sofianhamiti/hansom/releases/tag/v0.1.34) - 2027-01-01

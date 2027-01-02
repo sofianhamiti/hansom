@@ -126,7 +126,7 @@ final class Settings: ObservableObject {
     init(store: UserDefaults = .standard) {
         self.store = store
         guides = TaskGuides(store: store)
-        store.register(defaults: ["region": "us-east-1", "talk": [kVK_RightOption, 0]])
+        store.register(defaults: ["region": "us-east-1"])
         func text(_ name: String) -> String { store.string(forKey: name) ?? "" }
         let provider = Provider(rawValue: text("provider")) ?? .bedrock
         let chatGPT = store.object(forKey: "chatgpt") as? Bool ?? (store.object(forKey: "works") == nil)  // easier than a key, for who starts now
@@ -144,8 +144,16 @@ final class Settings: ObservableObject {
         thinking = min(max(0, store.integer(forKey: "thinking")), Self.levels.count - 1)
         func keys(_ name: String) -> Shortcut? { (store.array(forKey: name) as? [Int]).flatMap { $0.count == 2 ? Shortcut(key: $0[0], modifiers: $0[1]) : nil } }
         let usual = [optionKey, controlKey | optionKey, optionKey | shiftKey].map { Shortcut(key: kVK_Space, modifiers: $0) }
+        let fresh = ["chatgpt", "provider", "works", "shortcut"].allSatisfy { store.object(forKey: $0) == nil }  // before the next line saves one of them
         shortcut = keys("shortcut") ?? (store.object(forKey: "shortcut") == nil ? usual.first { $0.problem == nil } : nil)
-        talk = keys("talk")
+        if store.object(forKey: "talk") != nil {
+            talk = keys("talk")  // An empty saved binding means the owner turned it off.
+        } else if fresh {
+            talk = shortcut
+            store.set(shortcut.map { [$0.key, $0.modifiers] } ?? [], forKey: "talk")
+        } else {
+            talk = Shortcut(key: kVK_RightOption, modifiers: 0)  // Earlier installations used this default.
+        }
         picked = store.object(forKey: "provider") != nil || store.object(forKey: "works") != nil
         store.set(chatGPT, forKey: "chatgpt")
         store.set(keepsNothing, forKey: "keeps nothing")  // on for whoever starts now, and it stays on once they are set up

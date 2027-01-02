@@ -2,182 +2,185 @@ import AppKit
 import Testing
 @testable import Hansom
 
-/// In the suite of the bar, as only one of these bars at a time has the keyboard.
 extension BarTests {
-    /// A bar with a task under way. Sent words end in "not set up yet", as no AI is, and are in the field again.
-    @MainActor private final class Run {
+    @MainActor private final class Steering {
         let worker: Worker, voice: FakeVoice, bar: HiddenBar
 
-        init(_ says: String = "no, the blue one", _ phase: Worker.Phase = .working) {
+        init(_ phase: Worker.Phase = .working) {
             _ = NSApplication.shared
-            let store = "hansom.test.\(UUID())", none = FileManager.default.temporaryDirectory.appendingPathComponent(store)
-            worker = Worker(setup: Setup(settings: Settings(store: UserDefaults(suiteName: store)!)), harness: Harness(logs: none))
-            voice = FakeVoice(home: none)
+            let name = "hansom.test." + UUID().uuidString
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            worker = Worker(setup: Setup(settings: Settings(store: UserDefaults(suiteName: name)!)), harness: Harness(logs: folder))
+            voice = FakeVoice(home: folder)
             bar = HiddenBar(worker: worker, voice: voice, settings: { _ in })
-            (voice.model, voice.says) = (.ready, says)
+            voice.model = .ready
+            voice.says = "Use the second page"
             bar.front = { .current }
-            worker.overBar = { false }  // wherever the real pointer is
+            worker.overBar = { false }
             (worker.known, worker.phase) = (true, phase)
         }
 
-        var sent: Bool { if case .problem = worker.phase { true } else { false } }
-        var waits: Bool { worker.phase == .paused(goesOn: nil) && bar.model.redirect == nil }
-        func settle(_ seconds: Double = 0.08) async throws { try await Task.sleep(for: .seconds(seconds)) }
-        func until(_ met: () -> Bool) async throws { for _ in 0..<400 where !met() { try await settle(0.01) } }
-        func press(_ code: UInt16, _ text: String = "") {
-            bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
-        }
-        /// Held, spoken and let go, until the seconds count.
-        func speak() async throws {
-            try await settle()
-            bar.hold()
-            try await settle()
-            bar.release()
-            try await until { bar.model.redirect?.left != nil }
-        }
-    }
-
-    @Test(arguments: [true, false]) func aCorrectionByVoiceChangesTheTask(delayedEditor: Bool) async throws {
-        let run = Run()
-        run.bar.delaysEditor = delayedEditor
-        try await run.settle()
-        #expect(!run.worker.composing())
-        run.bar.hold()
-        #expect(run.worker.phase == .paused(goesOn: nil) && run.voice.listening && run.bar.model.redirect != nil)
-        #expect(run.worker.composing())  // an agent does not go on over it
-        run.worker.phase = .paused(goesOn: 3)  // the modifier that is let go, before the first step
-        try await run.settle()
-        #expect(run.worker.phase == .paused(goesOn: nil))
-        run.bar.release()
-        try await run.until { run.bar.model.redirect?.left != nil }
-        #expect(run.bar.model.text == "no, the blue one" && run.bar.model.redirect?.left == Redirect.moment && !run.sent)  // there to read first
-        let began = now()
-        try await run.until { run.sent }
-        #expect(run.sent && run.bar.model.redirect == nil && now() - began >= Double(Redirect.moment) - 0.1)
-    }
-
-    @Test func returnSendsACorrectionAtOnce() async throws {
-        let run = Run()
-        try await run.speak()
-        run.press(36, "\r")
-        #expect(run.sent)
-    }
-
-    /// With the pointer on the bar nothing counts, and the bar says so. Once it is gone, there is the whole moment again.
-    @Test func thePointerOnTheBarHoldsACorrection() async throws {
-        for way in ["leaves", "Return", "Esc", "elsewhere", "Stop"] {
-            let run = Run()
-            try await run.speak()
-            run.worker.overBar = { true }
-            try await run.until { run.bar.model.redirect?.rests == true }
-            #expect(run.bar.model.redirect?.rests == true)
-            try await run.settle(Double(Redirect.moment) + 0.4)
-            #expect(!run.sent && run.bar.model.redirect?.rests == true && run.bar.model.redirect?.left == Redirect.moment, "\(way)")
-            let left = now()
-            switch way {
-            case "leaves":
-                run.worker.overBar = { false }
-                try await run.until { run.bar.model.redirect?.rests == false }
-                try await run.until { run.bar.model.redirect?.left == 1 }
-                #expect(!run.sent && run.bar.model.redirect?.left == 1)
-                try await run.until { run.sent }
-                #expect(run.sent && now() - left > Double(Redirect.moment) - 0.05 && now() - left < Double(Redirect.moment) + 0.8)
-            case "Return":
-                run.press(36, "\r")
-                #expect(run.sent)
-            default:
-                if way == "Esc" { run.press(53) } else if way == "Stop" { run.worker.stop() } else { run.bar.clickElsewhere() }
-                run.worker.overBar = { false }
-                try await run.settle(Double(Redirect.moment) + 0.4)
-                #expect(!run.sent && run.bar.model.redirect == nil && run.bar.model.text == "no, the blue one", "\(way)")
-                #expect(run.worker.phase == (way == "Stop" ? .stopped : .paused(goesOn: nil)), "\(way)")
+        func settle() async throws { try await Task.sleep(for: .milliseconds(60)) }
+        func decoded() async throws {
+            for _ in 0..<200 where voice.listening || bar.firstResponder as? Field.Words == nil {
+                try await Task.sleep(for: .milliseconds(10))
             }
+            try await settle()
+        }
+        func key(_ code: UInt16, _ text: String, repeat repeating: Bool = false, at time: Double = ProcessInfo.processInfo.systemUptime) {
+            bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: time, windowNumber: bar.windowNumber, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: repeating, keyCode: code)!)
         }
     }
 
-    @Test func silenceAndStopLeaveTheTaskPaused() async throws {
-        for says in ["", ".", "Stop.", "Never mind"] {
-            let run = Run(says)
-            try await run.settle()
-            run.bar.hold()
-            run.bar.release()
-            try await run.until { !run.voice.listening }
-            try await run.settle()
-            run.worker.phase = .paused(goesOn: 3)
-            try await run.settle()
-            #expect(run.waits && run.bar.model.text == says && run.bar.model.unheard == says.isEmpty, "\(says)")
-        }
+    @Test func theUserOwnsAnEmptyCorrectionBeforeTheFirstKeystroke() async throws {
+        let run = Steering()
+        try await run.settle()
+        run.bar.change()
+        #expect(run.worker.composing() && run.worker.phase == .paused(goesOn: nil))
+        let event = try #require(CGEvent(source: nil))
+        run.worker.input.told(.acted, event)
+        #expect(run.worker.phase == .paused(goesOn: nil))
+        run.bar.clickElsewhere()
+        run.worker.input.told(.acted, event)
+        #expect(run.worker.phase == .paused(goesOn: nil))
     }
 
-    @Test func whateverTheUserDoesCallsTheSendingOff() async throws {
-        let ways: [(String, @MainActor (Run) -> Void)] = [
-            ("a letter", { $0.press(0, "x") }), ("Esc", { $0.press(53) }), ("elsewhere", { $0.bar.clickElsewhere() }), ("Stop", { $0.worker.stop() }),
-            // Another task has come since, and is paused too.
-            ("another task", { $0.worker.stop(); $0.worker.phase = .paused(goesOn: nil) }),
-        ]
-        for (name, act) in ways {
-            let run = Run()
-            try await run.speak()
-            #expect(run.bar.model.redirect?.left != nil, "\(name)")
-            act(run)
-            try await run.settle(Double(Redirect.moment) + 0.4)
-            #expect(!run.sent && run.bar.model.redirect == nil, "\(name)")
-            #expect(run.bar.model.text.hasPrefix("no, the blue one"), "\(name)")  // still there to send
-            #expect(run.worker.phase == (name == "Stop" ? .stopped : .paused(goesOn: nil)), "\(name)")
+    @Test func compactDictationAndAFoldedCorrectionStillOwnTheTask() {
+        let run = Steering(.paused(goesOn: nil))
+        run.bar.model.opened = false
+        run.bar.model.held = true
+        #expect(run.worker.composing())
+        run.bar.model.held = false
+        run.voice.listen()
+        #expect(run.worker.composing())
+        run.voice.cancel()
+        run.bar.model.text = "Use the second page"
+        for phase in [run.worker.phase, .asking("Continue?"), .working] {
+            run.worker.phase = phase
+            #expect(run.worker.composing())
         }
+        run.bar.model.text = ""
+        #expect(!run.worker.composing())
     }
 
-    @Test func aLetterTypedBeforeTheLastWordKeepsIt() async throws {
-        let run = Run()
-        run.voice.slow = 0.05
+    /// A click in another app is no answer, and no reason to take the question away.
+    @Test func aQuestionWaitsWhileTheUserIsInAnotherApp() throws {
+        let run = Steering(.asking("Send this email?")), finder = try #require(NSRunningApplication.finder)
+        run.worker.app = finder
+        run.worker.overBar = { false }
+        let click = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left))
+        click.setIntegerValueField(.eventTargetUnixProcessID, value: 1)
+        run.worker.input.told(.clicked, click)
+        #expect(run.worker.phase == .asking("Send this email?"))
+        click.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(finder.processIdentifier))
+        run.worker.input.told(.clicked, click)
+        #expect(run.worker.phase == .paused(goesOn: nil))  // what it is about may be another thing now
+    }
+
+    @Test(arguments: [UserInput.Act.clicked, .typed])
+    func directInputTakesOverEvenBeforeTheFirstStep(_ act: UserInput.Act) throws {
+        let run = Steering()
+        let event = try #require(CGEvent(source: nil))
+        run.worker.input.told(.moved, event)
+        #expect(run.worker.phase == .paused(goesOn: 3))
+        run.worker.input.told(act, event)
+        #expect(run.worker.phase == .paused(goesOn: nil))
+        run.worker.input.told(.moved, event)
+        #expect(run.worker.phase == .paused(goesOn: nil))
+    }
+
+    @Test(arguments: ["button", "Return", "release"])
+    func spokenCorrectionsWaitForANewSend(_ finish: String) async throws {
+        let run = Steering()
+        run.voice.slow = 0.06
+        try await run.settle()
+        if finish == "release" { run.bar.hold() } else { run.bar.listen() }
+        #expect(run.worker.phase == .paused(goesOn: nil) && run.worker.composing() && run.voice.listening)
+        let before = ProcessInfo.processInfo.systemUptime
+        switch finish {
+        case "release": run.bar.release()
+        case "Return": run.key(36, "\r")
+        default: run.bar.send()  // The same target can finish recording before its label updates.
+        }
+        run.key(36, "\r") // A second press while decoding cannot queue a send.
+        try await run.decoded()
+        run.key(36, "\r", at: before)
+        run.key(36, "\r", repeat: true)
+        if finish == "release" { try await Task.sleep(for: .seconds(2.2)) }
+        #expect(run.bar.model.text == run.voice.says && run.voice.decodes == 1)
+        #expect(run.worker.phase == .paused(goesOn: nil) && run.worker.composing())
+        run.key(36, "\r")
+        // This fixture has no model configured. Only an explicit send can reach that error.
+        guard case .problem = run.worker.phase else { Issue.record("The fresh Return did not send"); return }
+    }
+
+    @Test func aLateLetterAndAnExistingDraftSurviveRelease() async throws {
+        let run = Steering()
+        run.voice.slow = 0.06
+        run.bar.model.text = "First page."
         try await run.settle()
         run.bar.hold()
         run.bar.release()
-        run.press(0, "x")
-        try await run.until { run.bar.model.text.hasSuffix("x") }
-        try await run.settle()
-        #expect(run.bar.model.text == "no, the blue onex" && run.waits)
+        run.key(7, "x")
+        try await run.decoded()
+        #expect(run.bar.model.text == "First page. Use the second pagex")
+        #expect(run.worker.phase == .paused(goesOn: nil))
     }
 
-    @Test func stoppedWhileSpeakingSendsNothing() async throws {
-        let run = Run()
+    @Test func silentAndCancelledSteeringLeaveTheTaskPaused() async throws {
+        let run = Steering()
+        run.voice.says = ""
+        try await run.settle()
+        run.bar.listen()
+        run.bar.finishRecording()
+        try await run.decoded()
+        #expect(run.bar.model.unheard && run.bar.input.isEmpty)
+        run.bar.send()
+        #expect(run.bar.continues == 0 && run.worker.phase == .paused(goesOn: nil))
+        run.bar.hold()
+        run.bar.drop()
+        run.bar.release()
+        #expect(!run.voice.listening && run.bar.input.isEmpty && run.worker.phase == .paused(goesOn: nil))
+    }
+
+    @Test func stoppingDuringHeldDictationKeepsTheDraftAndReturnsTheKeyboard() async throws {
+        let run = Steering()
         try await run.settle()
         run.bar.hold()
+        #expect(run.voice.listening && !run.bar.isKeyWindow)
         run.worker.stop()
-        try await run.settle()
         run.bar.release()
-        try await run.until { !run.voice.listening }
+        for _ in 0..<100 where run.voice.listening { try await Task.sleep(for: .milliseconds(10)) }
         try await run.settle()
-        #expect(run.worker.phase == .stopped && run.bar.model.redirect == nil)
-        let other = Run()
-        try await other.settle()
-        other.bar.hold()
-        other.bar.drop()  // Esc in the app
-        other.bar.release()
-        try await other.settle()
-        #expect(other.waits && other.bar.model.text.isEmpty && !other.voice.listening)
+        #expect(!run.bar.isKeyWindow && !run.voice.listening && !run.bar.model.held)
+        #expect(run.bar.input == run.voice.says && run.worker.phase == .stopped)
     }
 
-    @Test func onlyWhatWasSaidDuringATaskGoesByItself() async throws {
-        let draft = Run()
-        draft.bar.model.text = "later"
-        for run in [draft, Run("a flat", .idle), Run("yes", .asking("Press Delete?")), Run("and then", .answer("42"))] {
-            let phase = run.worker.phase
-            try await run.settle()
+    @Test(arguments: [true, false]) func cancellingDuringCaptureOrDecodeKeepsTheEarlierDraft(_ decoding: Bool) async throws {
+        let run = Steering()
+        run.voice.slow = 0.08
+        run.bar.model.text = "Earlier draft"
+        try await run.settle()
+        run.bar.listen()
+        if decoding { run.bar.finishRecording() }
+        run.bar.drop()
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(run.bar.input == "Earlier draft" && !run.voice.listening && !run.bar.model.held)
+        #expect(run.worker.phase == .paused(goesOn: nil) && run.worker.composing())
+    }
+
+    @Test func hostSessionsKeepTheirOwnStopAndApprovalControls() async throws {
+        let run = Steering(.idle)
+        let host = FixtureWindow().session()
+        run.worker.askForDocumentAccess(host)
+        for phase in [run.worker.phase, Worker.Phase.working] {
+            run.worker.phase = phase
+            run.bar.change()
+            run.bar.listen()
             run.bar.hold()
-            #expect(run.bar.model.redirect == nil)
-            run.bar.release()
-            try await run.until { !run.voice.listening }
-            try await run.settle()
-            #expect(run.bar.model.redirect == nil && run.worker.phase == (phase == .working ? .paused(goesOn: nil) : phase))
+            #expect(!run.voice.listening && !run.bar.model.held && run.worker.host === host && run.worker.phase == phase)
         }
-        #expect(draft.bar.model.text == "later no, the blue one")
-    }
-
-    @Test func theBarSaysOnlyWhatIsKnown() {
-        #expect(Status.sends(2, rests: false) == "Changes the task in 2 s. Type to edit." && Status.sends(2, rests: true) == "Waits while the pointer is here. Type to edit.")
-        #expect(Status.working("Thinking", waited: 3, changing: true) == "Thinking" && Status.working("Thinking", waited: 12, changing: false) == "Waiting for the AI")
-        #expect(Status.working("Starting", waited: 0, changing: true) == "Changing the task" && Status.working("Pressing Reply", waited: 60, changing: true) == "Pressing Reply")
-        #expect(Status.paused("Pressing Reply") == "Paused at: Pressing Reply" && Status.paused("Thinking") == "Paused" && Status.paused("") == "Paused")
     }
 }

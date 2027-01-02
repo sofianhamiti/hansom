@@ -156,13 +156,53 @@ extension BarTests {
         try await desk.until("the harness has stopped") { desk.got.contains("stopped") }
         #expect(await client.call("do_task", ["task": "choose Large"]) == waits)
         desk.bar.release()
-        try await desk.until("the seconds count") { desk.bar.model.redirect?.left != nil }
+        try await desk.until("the correction is ready") { !desk.voice.listening && desk.bar.input == desk.voice.says }
         #expect(await client.call("do_task", ["task": "choose Large"]) == waits)
         #expect(worker.phase == .paused(goesOn: nil) && worker.agent == owner && desk.sent.filter { $0 == "stop" }.count == 1 && !desk.sent.contains("task"))
-        // The words are sent, and from then on the task is the user's.
+        desk.bar.leave()
+        #expect(desk.bar.model.opened && desk.bar.input == desk.voice.says)
+        #expect(await client.call("do_task", ["task": "choose Large"]) == waits)
+        #expect(worker.phase == .paused(goesOn: nil) && worker.agent == owner)
+        // The user explicitly sends the correction and takes over the task.
+        desk.bar.open()
+        desk.bar.send()
         try await desk.until("the correction was sent") { if case .problem = worker.phase { true } else { false } }
         #expect(worker.agent == nil && desk.bar.model.text == "no, the blue one")
         #expect(await client.call("wait") == "There is no task of yours.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_HARNESS"] != nil))
+    func anUnrelatedAssistantWaitsForAFollowUpDraft() async throws {
+        let desk = try Desk()
+        defer { desk.quit() }
+        try await Task.sleep(for: .milliseconds(200))
+        let client = try #require(Client(desk.folder.appendingPathComponent("mcp").path))
+        desk.worker.phase = .answer("The first page")
+        desk.worker.known = true
+        desk.bar.open()
+        desk.bar.model.text = "Now do the same on the second"
+        desk.bar.leaveForGood()
+        let refused = await client.result("do_task", ["task": "another task"])
+        #expect(refused.bad && refused.blocks.first?.contains("send or delete them") == true)
+        #expect(desk.worker.phase == .answer("The first page") && desk.worker.known && desk.bar.model.text == "Now do the same on the second")
+        desk.bar.new()
+        #expect(desk.bar.model.text.isEmpty && desk.bar.isVisible)
+        #expect(await client.call("do_task", ["task": "another task"]).contains("not set up"))
+    }
+
+    /// The step is none that Hansom knows, so nothing happens in Finder either way.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_HARNESS"] != nil))
+    func aYesIsForTheAppItWasAskedFor() async throws {
+        let desk = try Desk(), worker = desk.worker, finder = try #require(NSRunningApplication.finder)
+        defer { desk.quit() }
+        var said: [String] = []
+        worker.harness.trace = { said.append($0) }
+        (worker.app, worker.phase) = (finder, .working)
+        for (asked, answer) in [(finder.processIdentifier, "no such step"), (1, "the screen has changed")] {
+            worker.askedIn = asked
+            worker.harness.got(["type": "run", "id": 7, "do": "nothing", "confirmed": true])
+            try await desk.until(answer) { said.contains { $0.contains(answer) } }
+        }
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_HARNESS"] != nil))
@@ -175,10 +215,10 @@ extension BarTests {
         desk.bar.hold()
         desk.bar.release()
         try await desk.until("it was heard") { desk.bar.model.text == "Yes." }
-        try await Task.sleep(for: .seconds(Double(Redirect.moment) + 0.4))
+        try await Task.sleep(for: .milliseconds(100))
         #expect(worker.phase == .asking("Press “Delete order”?") && desk.sent.allSatisfy { !$0.hasPrefix("answer") })
         // With Return they are words for the task: the question is called off, and nobody said yes to it.
-        desk.bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: desk.bar.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
+        desk.bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: desk.bar.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
         try await desk.until("the harness has stopped") { desk.got.contains("stopped") }
         try await Task.sleep(for: .milliseconds(200))
         #expect(desk.sent.contains("stop") && desk.sent.allSatisfy { !$0.hasPrefix("answer") })

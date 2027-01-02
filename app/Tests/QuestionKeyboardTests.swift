@@ -95,6 +95,31 @@ import Testing
         #expect(worker.phase == .stopped)
     }
 
+    @Test func aPressedEscapeKeepsItsOriginalAction() {
+        let (bar, worker) = panel()
+        worker.phase = .paused(goesOn: nil)
+        bar.makeKey()
+        for opened in [true, false] {
+            bar.model.opened = opened
+            deliver(53, .keyDown, to: bar, input: worker.input)
+            bar.model.opened = !opened
+            deliver(53, .keyUp, to: bar, input: worker.input)
+            #expect(worker.phase == .paused(goesOn: nil) && bar.model.opened == !opened && bar.isKeyWindow)
+        }
+    }
+
+    @Test func theNarrowPauseKeepsTheGlobalDoubleEscape() throws {
+        let (bar, worker) = panel()
+        bar.model.side = true
+        worker.phase = .paused(goesOn: nil)
+        bar.makeKey()
+        deliver(53, .keyDown, to: bar, input: worker.input)
+        deliver(53, .keyUp, to: bar, input: worker.input)
+        #expect(worker.phase == .paused(goesOn: nil) && bar.isKeyWindow)
+        deliver(53, .keyDown, to: bar, input: worker.input)
+        #expect(worker.phase == .stopped)
+    }
+
     @Test func anotherApplicationsReturnAndQuickEscapesStayOnTheGlobalPath() throws {
         let (bar, worker) = panel()
         worker.phase = .paused(goesOn: nil)
@@ -138,7 +163,15 @@ import Testing
         }
         bar.model.text = "Keep this draft"
         press(53)
-        #expect(worker.phase == .paused(goesOn: nil) && !bar.model.opened && bar.model.text == "Keep this draft")
+        #expect(worker.phase == .paused(goesOn: nil) && bar.model.opened && !bar.isKeyWindow && bar.model.text == "Keep this draft")
+        // Words that were not sent stay in view, and nothing goes on without them.
+        bar.makeKey()
+        bar.makeFirstResponder(nil)
+        bar.model.opened = false
+        press(36)
+        #expect(bar.continues == 1 && worker.phase == .paused(goesOn: nil) && bar.model.text == "Keep this draft")
+        press(53)
+        #expect(worker.phase == .paused(goesOn: nil) && !bar.isKeyWindow && bar.model.text == "Keep this draft")
         bar.open()
         for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
         bar.front = { .current }
@@ -151,10 +184,13 @@ import Testing
         bar.open()
         for _ in 0..<40 where (bar.firstResponder as? Field.Words)?.string != "" { try await Task.sleep(for: .milliseconds(10)) }
         press(53)
+        #expect(worker.phase == .paused(goesOn: nil) && !bar.model.opened && !bar.isKeyWindow)
+        bar.makeKey()
+        press(53)
         #expect(worker.phase == .stopped)
     }
 
-    @Test func aRequiredCorrectionKeepsEmptyEditorKeysFromActing() async throws {
+    @Test func aRequiredCorrectionCanBeFoldedButCannotResumeEmpty() async throws {
         let (bar, worker) = panel()
         worker.phase = .paused(goesOn: nil)
         worker.pauseForPointClarification()
@@ -166,7 +202,7 @@ import Testing
             deliver(key, .keyDown, to: bar, input: worker.input)
             deliver(key, .keyUp, to: bar, input: worker.input)
         }
-        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil) && bar.model.opened)
+        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil) && !bar.model.opened && worker.correctionProblem != nil)
     }
 
     @Test func openArmsOnlyTheQuestionItSelected() throws {

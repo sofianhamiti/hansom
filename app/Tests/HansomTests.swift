@@ -179,7 +179,7 @@ private func entry(_ role: String, _ title: String, x: Int = 0, y: Int, layer: S
         j.keys = keys
         return Worker.words(action, name, j)
     }
-    #expect(words("press", "Search") == "Pressing Search" && words("click") == "Clicking")
+    #expect(words("press", "Search") == "Pressing “Search”" && words("click") == "Clicking")
     #expect(words("keys", keys: ["cmd", "f"]) == "Pressing Command+F")
     #expect(words("type", "Password", text: "my secret") == "Typing")
     #expect(words("open", text: "https://www.example.com/x") == "Opening www.example.com" && words("open", text: "Safari") == "Opening Safari")
@@ -240,6 +240,19 @@ private func entry(_ role: String, _ title: String, x: Int = 0, y: Int, layer: S
     let links = Answer.Links(), v = NSTextView()
     #expect(!links.textView(v, clickedOnLink: URL(string: "https://example.com")!, at: 0))  // left to macOS, which opens it
     #expect(links.textView(v, clickedOnLink: URL(string: "file:///etc/passwd")!, at: 0))
+}
+
+@Test func newVoiceShortcutSharesOpenAndKeepsEarlierChoices() throws {
+    let name = "hansom.shortcuts.\(UUID())"
+    let store = try #require(UserDefaults(suiteName: name))
+    defer { store.removePersistentDomain(forName: name) }
+    let fresh = Settings(store: store)
+    #expect(fresh.shortcut != nil && fresh.talk == fresh.shortcut)
+    #expect(Settings(store: store).talk == fresh.talk)
+    fresh.talk = nil
+    #expect(Settings(store: store).talk == nil)
+    store.removeObject(forKey: "talk")
+    #expect(Settings(store: store).talk == Shortcut(key: kVK_RightOption, modifiers: 0))
 }
 
 @Test func settingsAreKeptAndTheKeyIsNotAmongThem() throws {

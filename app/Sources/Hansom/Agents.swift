@@ -161,7 +161,10 @@ final class Agents {
             switch tool {
             case "do_task":
                 if worker.setup.settings.hostOnly { return Agents.said("Hansom uses your assistant as planner. Use host_start, or choose a provider under AI for do_task.", true) }
-                if mine, case .paused = worker.phase, worker.composing() { return Agents.said("The user is composing a correction. Use wait.", false) }
+                if worker.composing() {
+                    if mine, worker.busy { return Agents.said("The user is composing a correction. Use wait.", false) }
+                    return Agents.said("The user has words in Hansom that are not sent. Ask them to open Hansom and send or delete them, then try again.", true)
+                }
                 let task = (given["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 // Where it was, else in Finder: the app in front is the agent's own.
                 let before = mine ? worker.app.flatMap { $0.isTerminated ? nil : $0 } : nil

@@ -3,8 +3,8 @@ import SwiftUI
 
 /// The bar at the top of the screen: a field to type in and one block under
 /// it. During a task it is a small pill, also when that is paused, and the
-/// field only comes when the user wants to say something. Closed, the next task
-/// is a new one; what was typed stays, and earlier ones are under Recent.
+/// field opens when the user wants to say something. Dismissing a follow-up
+/// keeps its draft and conversation together. New Task starts over.
 /// It never brings Hansom to the front.
 class Bar: NSPanel, NSWindowDelegate {
     final class Model: ObservableObject {
@@ -17,9 +17,7 @@ class Bar: NSPanel, NSWindowDelegate {
         @Published var hasKeyboard = false
         /// The talk key is down.
         @Published var held = false
-        /// What is being said is for the task under way, and changes it by itself.
-        @Published var redirect: Redirect?
-        /// The talk key was held during a task, and no word came.
+        /// The recording finished without a word for the draft.
         @Published var unheard = false
         /// The task goes on with what the user just added.
         @Published var changing = false
@@ -29,8 +27,6 @@ class Bar: NSPanel, NSWindowDelegate {
         @Published var calls = 0
         /// The answer was copied just now.
         @Published var copied = false
-        /// The answer was marked bad just now: what was wrong with it?
-        @Published var asksWhy = false
         /// The user looks at what is under the answer: it is a pill now.
         @Published var folded = false
         /// At the left or right edge of the screen: a narrow column there, and its pill stands upright.
@@ -49,6 +45,8 @@ class Bar: NSPanel, NSWindowDelegate {
         @Published var update = false
         /// The pointer is on the line that says how long it took.
         @Published var points = false
+        /// The answer whose sources are open.
+        @Published var sources: String?
     }
 
     /// Around a round button of 24 that is 14 from the edge; so one line is a capsule.
@@ -97,8 +95,9 @@ class Bar: NSPanel, NSWindowDelegate {
         worker.overBar = { [weak self] in self.map { $0.isVisible && $0.frame.contains(NSEvent.mouseLocation) } ?? false }
         worker.composing = { [weak self] in self?.composes ?? false }
         worker.input.panelKey = { [weak self] event in
-            guard let self, focusedQuestion != nil || ownsPausedKeyboard, let key = NSEvent(cgEvent: event),
-                  Self.isPlainDecisionKey(key.keyCode, key.modifierFlags) else { return false }
+            guard let self, let key = NSEvent(cgEvent: event), Self.isPlainDecisionKey(key.keyCode, key.modifierFlags) else { return false }
+            let paused = ownsPausedKeyboard && (key.keyCode != 53 || model.opened || stopKeyHint)
+            guard focusedQuestion != nil || paused else { return false }
             let target = event.getIntegerValueField(.eventTargetUnixProcessID)
             return target == 0 || target == getpid()
         }
@@ -110,8 +109,7 @@ class Bar: NSPanel, NSWindowDelegate {
         }
         worker.overStop = { [weak self] in
             guard let self, isVisible else { return false }
-            let at = pointer()
-            return model.side ? dockStop.contains(at) : frame.contains(at) && at.x > frame.maxX - 60
+            return dockStop.contains(pointer())
         }
         worker.pointing.panelNumber = windowNumber
         worker.pointing.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.model.objectWillChange.send() }.store(in: &watching)
@@ -121,13 +119,13 @@ class Bar: NSPanel, NSWindowDelegate {
             guard let self, $0 else { return }
             keepEdits()  // a new recording can begin before the previous field gets focus
             voiceTurn += 1
-            (starts, typed) = (false, [])  // a Return is for one recording only
+            typed.removeAll()
             DispatchQueue.main.async { if self.voice.listening { self.worker.prepare() } }  // the microphone first
         }.store(in: &watching)
         worker.$doing.sink { [model] _ in model.doingAt = Date() }.store(in: &watching)
         // A click in another app; the keyboard may be there already.
         clicks = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.fold() }
-        voice.full = { [weak self] in self?.heard(start: false) }
+        voice.full = { [weak self] in self?.finishRecording() }
         worker.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.changed() }.store(in: &watching)
         voice.objectWillChange.merge(with: model.objectWillChange).receive(on: DispatchQueue.main)
             .sink { [weak self] in if let self, isVisible { changed() } }.store(in: &watching)
@@ -138,7 +136,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     func show() {
         // Hidden for long, it starts afresh; the answer is still under Recent.
-        if !isVisible, finished, Date().timeIntervalSince(hiddenAt) > 600 { (sent, _) = ("", finish()) }
+        if !isVisible, finished, !hasUnsentDraft, Date().timeIntervalSince(hiddenAt) > 600 { (sent, _) = ("", finish()) }
         (model.opened, model.folded) = (true, false)
         if !isVisible { (model.calls, model.recent) = (model.calls + 1, hasRecent) }
         place(on: .withPointer)
@@ -154,12 +152,13 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// The user wants to say something about the task under way.
     func change() {
-        if worker.pendingQuestion != nil { return orderFrontRegardless() }
+        if worker.host != nil || worker.pendingQuestion != nil { return orderFrontRegardless() }
         worker.pause(moved: false)
         open()
     }
 
-    private var pausedPress: (key: UInt16, source: Int64, time: Double)?
+    private enum PauseAction { case fold, stop, resume }
+    private var pausedPress: (key: UInt16, source: Int64, time: Double, action: PauseAction)?
     private var reviewedAt = 0.0
     private var answerPress: (key: UInt16, source: Int64, time: Double)?
     private var mousePress: (request: Int?, time: Double)?
@@ -167,7 +166,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     private var canReview: Bool {
         worker.pendingQuestion != nil && !worker.pointing.active &&
-            !voice.listening && !model.held && model.redirect == nil && editor?.hasMarkedText() != true
+            !voice.listening && !model.held && editor?.hasMarkedText() != true
     }
 
     var focusedQuestion: Int? {
@@ -182,9 +181,15 @@ class Bar: NSPanel, NSWindowDelegate {
             (firstResponder === self || editor != nil) && !worker.pointing.active && !voice.listening && !model.held
     }
 
+    private var hasManualKeyboard: Bool {
+        worker.phase == .paused(goesOn: nil) && model.hasKeyboard && ownsPausedKeyboard && editor?.hasMarkedText() != true
+    }
+
+    fileprivate var stopKeyHint: Bool { pauseKeyHints && !model.opened && !model.side }
+
     fileprivate var pauseKeyHints: Bool {
-        model.hasKeyboard && ownsPausedKeyboard && (!model.opened || model.text.isEmpty && editor?.string.isEmpty != false) &&
-            worker.correctionProblem == nil && model.redirect == nil && !model.unheard && editor?.hasMarkedText() != true
+        hasManualKeyboard && model.text.isEmpty && (!model.opened || editor?.string.isEmpty != false) &&
+            worker.correctionProblem == nil && !model.unheard
     }
 
     private func pausedKey(_ e: NSEvent) -> Bool {
@@ -195,25 +200,38 @@ class Bar: NSPanel, NSWindowDelegate {
         let released = e.type == .keyUp, press = pausedPress
         if released || !e.isARepeat { pausedPress = nil }
         guard e.windowNumber == windowNumber, isKeyWindow else { return true }
-        guard ownsPausedKeyboard, model.redirect == nil, !model.unheard else { return false }
+        guard ownsPausedKeyboard else { return false }
+        let action: PauseAction?
+        if e.keyCode == 53 {
+            action = model.opened || !model.text.isEmpty ? .fold : (stopKeyHint ? .stop : nil)
+        } else {
+            action = pauseKeyHints ? .resume : nil
+        }
         guard e.timestamp > began, released || !e.isARepeat else { return true }
         if !released, let editor, editor.hasMarkedText() {
             if e.keyCode == 53 { editor.inputContext?.discardMarkedText() }
             else { editor.keyDown(with: e) }
-        } else if model.opened && (!model.text.isEmpty || editor?.string.isEmpty == false) {
-            return false // The field sends its correction. Escape folds it and keeps the draft.
-        } else if pauseKeyHints, let source = e.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) {
+        } else if e.keyCode != 53 && (!model.text.isEmpty || model.opened && editor?.string.isEmpty == false) {
+            return false  // Return sends the field's correction.
+        } else if let action, let source = e.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) {
             if !released {
-                pausedPress = (e.keyCode, source, e.timestamp)
-            } else if let press, press.key == e.keyCode, press.source == source, press.time > began, e.timestamp >= press.time {
-                // Keep keyboard focus throughout the press so repeats cannot land in the other app.
-                if e.keyCode == 53 { worker.stop() } else { continueTask() }
+                pausedPress = (e.keyCode, source, e.timestamp, action)
+            } else if let press, press.key == e.keyCode, press.source == source, press.action == action,
+                      press.time > began, e.timestamp >= press.time {
+                switch action {
+                case .fold: leave()
+                case .stop: worker.stop()
+                case .resume: continueTask()
+                }
             }
         }
         return true
     }
 
-    func continueTask() { worker.goOn() }
+    func continueTask() {
+        guard !voice.listening, !model.held, !waitingForEditor, model.words.isEmpty else { return }
+        worker.goOn()
+    }
 
     private static func isPlainDecisionKey(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
         [36, 76, 53].contains(key) && flags.isDisjoint(with: [.command, .option, .control, .shift, .function])
@@ -303,7 +321,7 @@ class Bar: NSPanel, NSWindowDelegate {
     func answerButton(_ yes: Bool, for request: Int) {
         if handlingMouse {
             guard let press = mousePress, press.request == request else { return }
-            worker.answer(yes, for: request, beganAt: press.time)
+            worker.answer(yes, for: request, beganAt: press.time, mouse: true)
         } else { worker.answer(yes, for: request) }
     }
 
@@ -322,7 +340,7 @@ class Bar: NSPanel, NSWindowDelegate {
     func new() {
         worker.setup.settings.guides.clear()
         worker.pointing.clear()
-        voice.cancel()
+        drop()
         finish()
         (model.text, sent) = ("", "")
         open()
@@ -342,10 +360,12 @@ class Bar: NSPanel, NSWindowDelegate {
         point(at: nil)
     }
 
-    /// Esc, Command-W and the x: the next task is new.
+    private var hasUnsentDraft: Bool { !model.text.isEmpty || voice.listening || waitingForEditor }
+
+    /// Closing a follow-up keeps the conversation its draft belongs to.
     func leaveForGood() {
         leave()
-        if finished { finish() }
+        if finished, !hasUnsentDraft { finish() }
     }
 
     private func finish() {
@@ -362,7 +382,7 @@ class Bar: NSPanel, NSWindowDelegate {
         if let latest = session.tasks.last, [.problem, .stopped].contains(latest.end), model.words.isEmpty {
             model.text = latest.title
         }
-        (hiddenAt, model.asksWhy) = (Date(), false)
+        hiddenAt = Date()
         list(false)
         open()
     }
@@ -520,10 +540,10 @@ class Bar: NSPanel, NSWindowDelegate {
     func leave() {
         switch worker.phase {
         case .asking, .working: break
-        case .paused:  // a pill again, and the keyboard is the app's; a second Esc stops the task
+        case .paused:  // the keyboard is the app's again
             orderOut(nil)
             orderFrontRegardless()
-            model.opened = false
+            if !hasUnsentDraft { model.opened = false }  // words that were not sent stay in view
         default:
             hiddenAt = Date()
             orderOut(nil)
@@ -547,7 +567,7 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     func copy(_ answer: String, to board: NSPasteboard = .general) {
-        copyText(Answer.plain(answer), to: board)
+        copyText(Answer.plain(AnswerSources(answer).answer), to: board)
     }
 
     private func copyText(_ text: String, to board: NSPasteboard) {
@@ -593,7 +613,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     func armPoint() {
         worker.setup.settings.guides.clear()
-        calm()
+        clearUnheard()
         worker.pause(moved: false)
         worker.pointing.arm()
         makeKey()
@@ -609,7 +629,6 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     func changingPointRectangle() {
-        starts = false  // A spoken question needs a fresh Ask after the picture changes.
         worker.pointing.changingRectangle()
     }
 
@@ -670,9 +689,13 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     func send() {
-        calm()
+        guard worker.host == nil else { return }
+        if voice.listening { return finishRecording() }
+        guard !waitingForEditor else { return }
+        if handlingMouse, let mousePress, mousePress.time <= draftReadyAt { return }
+        guard !model.unheard || !inputWords.isEmpty else { return }
+        clearUnheard()
         if worker.pointing.armed || worker.pointing.choosing { return }
-        if voice.listening { return heard(start: true) }
         if worker.pointing.item != nil {
             guard worker.pointing.pending == nil, !worker.pointing.preparing else { return }
             finishChoosing()
@@ -699,7 +722,7 @@ class Bar: NSPanel, NSWindowDelegate {
         }
         let text = model.words
         if text.isEmpty { return continueTask() }
-        guard let app = front() else { return }
+        guard worker.targetAvailable(), let app = front() else { return }
         (model.text, sent) = ("", worker.busy && !sent.isEmpty ? sent + "\n" + text : text)
         let changes = worker.busy && worker.known
         worker.ask(text, in: app, useGuides: true)
@@ -714,6 +737,8 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// A request that never got going is in the field again, unless something else is there.
     private func giveBack() {
+        if model.held { letUp() }
+        if voice.listening { finishRecording() }
         switch worker.phase {
         case .answer, .submitted: sent = ""
         default: if worker.began { sent = "" }
@@ -723,8 +748,8 @@ class Bar: NSPanel, NSWindowDelegate {
 
     // MARK: speaking
 
-    /// Return came while the last words were still being read.
-    private var starts = false
+    /// An input already on its way when the transcript appeared cannot submit it.
+    private var draftReadyAt = -Double.infinity
     /// Queued keys belong to this recording even if another one starts before the editor appears.
     private var voiceTurn = 0
     /// What was typed meanwhile, for the field.
@@ -733,20 +758,22 @@ class Bar: NSPanel, NSWindowDelegate {
     /// What was heard last: until it is edited, the bar keeps the height it had.
     private var said = ""
 
-    private var counting: Timer?, escape: Any?
+    private var escape: Any?
 
     /// The user is saying or typing a change to the task: nothing goes on by itself.
-    var composes: Bool { model.opened && (worker.pointing.active || model.held || voice.listening || model.redirect != nil || model.unheard || !model.words.isEmpty) }
+    var composes: Bool {
+        if model.held || voice.listening { return true }
+        // Host approval can be shown over a draft from before the session.
+        if worker.host != nil, !model.opened { return false }
+        return hasUnsentDraft || worker.pointing.active || (model.opened && worker.pauseBeganAt != nil)
+    }
 
     /// The talk key went down. The keyboard stays with the app until it is let go.
     func hold() {
-        if worker.host != nil, worker.pendingQuestion != nil { return }
-        guard !voice.listening, !worker.pointing.armed, worker.pointing.mode != .search else { return }
-        let more = model.redirect?.left != nil  // one more sentence, before the first was sent
-        calm()
+        guard worker.host == nil else { return }
+        guard !voice.listening, !worker.pointing.armed, worker.pointing.mode != .search, editor?.hasMarkedText() != true else { return }
+        clearUnheard()
         worker.pause(moved: false)
-        // A draft that is there is not for this.
-        if !worker.pointing.active, case .paused = worker.phase, worker.known, model.words.isEmpty || more { model.redirect = Redirect(task: worker.endedAt) }
         model.held = true
         voice.listen()
         show()
@@ -760,13 +787,16 @@ class Bar: NSPanel, NSWindowDelegate {
         guard model.held else { return }
         letUp()
         if isVisible, worker.phase != .working, !worker.pointing.armed { open() }  // now the keyboard is the bar's: Return may come before the last word
-        if voice.listening { heard(start: false) } else { calm() }
+        if voice.listening { finishRecording() }
     }
 
     /// Esc, or the key was meant for something else: what was said is gone, and the task waits.
     func drop() {
+        voiceTurn += 1
+        keepEdits()
+        typed.removeAll()
         letUp()
-        calm()
+        clearUnheard()
         voice.cancel()
     }
 
@@ -776,47 +806,20 @@ class Bar: NSPanel, NSWindowDelegate {
         escape = nil
     }
 
-    /// Nothing is sent by itself any more.
-    func calm() {
-        counting?.invalidate()
-        counting = nil
-        if model.redirect != nil { model.redirect = nil }
+    private func clearUnheard() {
         if model.unheard { model.unheard = false }
     }
 
-    /// `end`: when it is sent; nil: the moment to read it begins now.
-    private func count(until end: Double? = nil) {
-        guard !worker.pointing.active, let redirect = model.redirect, redirect.fits(worker, model.text), isKeyWindow, !voice.listening, !model.held else { return calm() }
-        // With the pointer on the bar it waits, and says so; after that there is the whole moment again.
-        let rests = worker.overBar(), end = rests ? nil : end ?? now() + Double(Redirect.moment)
-        let left = end.map { Int(($0 - now()).rounded(.up)) } ?? Redirect.moment
-        guard left > 0 else { return send() }
-        var next = redirect
-        (next.left, next.rests) = (left, rests)
-        if next != redirect { model.redirect = next }
-        counting = .scheduledTimer(withTimeInterval: 0.1, repeats: false) { [weak self] _ in self?.count(until: end) }
-    }
-
-    /// What was heard goes after what was typed; `start`: and it starts at once.
-    func heard(start: Bool) {
-        starts = start || starts
+    func finishRecording() {
         let turn = voiceTurn
         voice.finish { [self] words in
             guard turn == voiceTurn else { return }
-            let start = starts
-            starts = false
-            if voice.problem != nil { typed.removeAll(where: submits) }
             input = with(words)
             said = input
-            if start, !words.isEmpty, typed.isEmpty { return send() }  // with something typed since, the user sees it first
-            if model.redirect != nil {
-                if Redirect.counts(words), typed.isEmpty { model.redirect?.words = model.text } else {
-                    calm()
-                    model.unheard = words.isEmpty && typed.isEmpty
-                }
-            }
+            draftReadyAt = ProcessInfo.processInfo.systemUptime
+            model.unheard = words.isEmpty && inputWords.isEmpty && typed.isEmpty && voice.problem == nil
             waitingForEditor = true
-            guard isKeyWindow else { keepEdits(); return calm() }
+            guard isKeyWindow else { return keepEdits() }
             open()
             // The field can get the words a moment later: a letter before that would replace them.
             for _ in 0..<50 where turn == voiceTurn && waitingForEditor && editor?.string != input {
@@ -827,13 +830,13 @@ class Bar: NSPanel, NSWindowDelegate {
                 typeHere()
                 keepEdits()  // If the field is still unavailable, keep the edits in the visible draft.
             }
-            if model.redirect?.words != nil { count() }
         }
     }
 
     private func replayEdits() {
         guard waitingForEditor, isKeyWindow, let editor, editor.string == input else { return }
         let keys = typed
+        draftReadyAt = ProcessInfo.processInfo.systemUptime
         (typed, waitingForEditor) = ([], false)
         editor.moveToEndOfDocument(nil)
         for key in keys { sendEvent(key) }
@@ -847,6 +850,7 @@ class Bar: NSPanel, NSWindowDelegate {
     private func keepEdits() {
         guard waitingForEditor else { return }
         waitingForEditor = false
+        draftReadyAt = ProcessInfo.processInfo.systemUptime
         guard !typed.isEmpty else { return }
         let draft = NSTextView(frame: .zero)
         draft.isRichText = false
@@ -861,17 +865,19 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// With the keyboard: Return and Esc are for the bar then.
     func listen() {
-        makeKey()
+        guard worker.host == nil, !voice.listening, !worker.pointing.armed, worker.pointing.mode != .search,
+              editor?.hasMarkedText() != true else { return }
+        clearUnheard()
+        worker.pause(moved: false)
+        open()
         voice.listen()
     }
 
     /// The user went elsewhere: what was said stays, and nothing starts.
     private func keepSpoken() {
-        calm()
-        starts = false
-        typed.removeAll(where: submits)
+        clearUnheard()
         keepEdits()
-        if voice.listening { heard(start: false) }
+        if voice.listening { finishRecording() }
     }
 
     override func orderOut(_ sender: Any?) {
@@ -897,13 +903,13 @@ class Bar: NSPanel, NSWindowDelegate {
         if worker.pointing.active || voice.listening || !model.words.isEmpty, model.sure != nil { model.sure = nil }  // the list is away
         // A modifier let go before the first step would start it again in the middle of a sentence.
         if composes, case .paused(_?) = worker.phase { worker.pause(moved: false) }
-        if case .paused = worker.phase {} else if model.redirect != nil || model.unheard { calm() }
+        if model.unheard, !inputWords.isEmpty { clearUnheard() }
         if worker.phase != .working, model.changing { model.changing = false }
         let before = was, shownOn = isVisible ? screen : nil
         was = worker.phase
         if was != before {
             said = ""
-            (model.asksWhy, model.folded) = (false, false)
+            model.folded = false
             point(at: nil)
         }
         if before == .working, worker.correctionProblem != nil {
@@ -936,6 +942,7 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     fileprivate var dockAtTop: Bool { offset.y <= 0 }
+    fileprivate var dockAtLeft: Bool { model.side && offset.x < 0 }
     fileprivate var stopInDock = CGRect.zero
     /// The rendered Stop label, in screen coordinates for the worker’s mouse listener.
     var dockStop: CGRect {
@@ -1006,8 +1013,17 @@ class Bar: NSPanel, NSWindowDelegate {
     /// It can be dragged by all of it but a text, which is there to be selected.
     private func mouse(_ e: NSEvent) {
         if e.type == .leftMouseDown {
+            let hit = contentView?.hitTest(e.locationInWindow)
+            let text = hit as? NSText
+            // Repeated clicks select words in text. A replacement button needs a fresh press.
+            if e.clickCount > 1, text?.isSelectable != true {
+                (mousePress, grip, held) = (nil, nil, false)
+                return
+            }
             mousePress = (worker.pendingQuestion, e.timestamp)
+            (held, grip) = (false, hit is NSScroller || text?.string.isEmpty == false ? nil : gripped(at: pointer(), field: text != nil))
         }
+        guard mousePress != nil else { return }
         handlingMouse = true
         defer {
             handlingMouse = false
@@ -1020,8 +1036,6 @@ class Bar: NSPanel, NSWindowDelegate {
             }
         }
         if e.type == .leftMouseDown {
-            let hit = contentView?.hitTest(e.locationInWindow), text = (hit as? NSText)?.string
-            (held, grip) = (false, hit is NSScroller || text?.isEmpty == false ? nil : gripped(at: pointer(), field: text != nil))
             if grip?.field != true { super.sendEvent(e) }
             return
         }
@@ -1031,6 +1045,7 @@ class Bar: NSPanel, NSWindowDelegate {
             self.grip?.at = at
             if !held, hypot(at.x - grip.start.x, at.y - grip.start.y) > 3 {
                 held = true
+                if worker.phase == .working, worker.host == nil { worker.pause(moved: true) }
                 point(at: nil)
                 // Let go far away: what was pressed does nothing.
                 if !grip.field, let off = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: -9999, y: -9999), modifierFlags: [], timestamp: e.timestamp, windowNumber: windowNumber, context: nil, eventNumber: e.eventNumber, clickCount: 1, pressure: 0) { super.sendEvent(off) }
@@ -1106,6 +1121,8 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     override func sendEvent(_ e: NSEvent) {
+        // The global double Escape already stopped this task. Its second press must leave the receipt visible.
+        if e.type == .keyDown, e.keyCode == 53, let stamp = worker.stopEscapeAt, stamp == e.cgEvent?.timestamp { return }
         // What Hansom posts itself never answers its own question.
         if [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp].contains(e.type), e.cgEvent?.getIntegerValueField(.eventSourceUserData) == Hands.tag { return }
         if [.flagsChanged, .leftMouseDown, .rightMouseDown].contains(e.type) { (answerPress, pausedPress) = (nil, nil) }
@@ -1117,13 +1134,8 @@ class Bar: NSPanel, NSWindowDelegate {
             if reviewKey(e.keyCode, flags: e.modifierFlags, repeat: !released && e.isARepeat,
                          time: e.timestamp, physical: physical, source: source, released: released, edit: e) { return }
         }
+        if e.type == .keyDown, submits(e), waitingForEditor || e.timestamp <= draftReadyAt || e.isARepeat { return }
         if [.keyDown, .keyUp].contains(e.type), pausedKey(e) { return }
-        // Whatever the user does now, they decide: Return and Send still send.
-        if [.keyDown, .leftMouseDown, .rightMouseDown].contains(e.type) { calm() }
-        // The second click on Stop is not for the New Task that has come there.
-        if e.type == .leftMouseDown, e.clickCount > 1, now() < worker.endedAt + 0.5 { return }
-        // Nor is the second click on a cross a yes, however slow a double-click this Mac allows.
-        if e.type == .leftMouseDown, e.clickCount > 1, lists { return }
         if [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(e.type) { return mouse(e) }
         guard e.type == .keyDown else { return super.sendEvent(e) }
         if waitingForEditor, e.keyCode != 53 {
@@ -1135,12 +1147,12 @@ class Bar: NSPanel, NSWindowDelegate {
         if worker.pointing.armed, enter && !more { return send() }
         if worker.pointing.active, e.keyCode == 53 { return dismissPoint() }
         if voice.listening {
-            if e.keyCode == 53 { voice.cancel() } else if enter, !more, typed.isEmpty { heard(start: true) } else if model.held {
+            if e.keyCode == 53 { drop() } else if enter, !more { finishRecording() } else if model.held {
                 voice.cancel()  // a slow ⌥2 in the text of the bar
                 model.text += e.characters ?? ""
             } else {  // to edit the words
                 typed.append(e)
-                heard(start: false)
+                finishRecording()
             }
         } else if more, let editor, !editor.hasMarkedText() { editor.insertNewlineIgnoringFieldEditor(nil) } else if e.keyCode == 53 {
             if lists { return list(false) }
@@ -1164,50 +1176,141 @@ struct BarView: View {
     unowned let bar: Bar
 
     var body: some View {
-        switch worker.phase {
-        case .working: pill
-        case .paused(let goesOn) where !model.opened: paused(goesOn)
-        case .answer where model.folded, .submitted where model.folded, .problem where model.folded, .stopped where model.folded: folded
-        default: full
-        }
+        // One view while it works and waits: a click that pauses it must still end on the button it began on.
+        if compact { strip } else if model.folded, finished { folded } else { full }
     }
 
-    @ViewBuilder private var pill: some View {
-        // The worker takes the click on Stop.
-        if model.side {
-            docked(paused: false) {
-                TimelineView(.periodic(from: worker.started, by: 1)) { t in
-                    let text = says(t.date)
-                    step(text, lines: 2).help(text)
-                }
-            }
-        } else {
-            small {
-                Face(mood: .working, size: 22)
-                TimelineView(.periodic(from: worker.started, by: 1)) { t in
-                    let says = Text(says(t.date)).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    ViewThatFits(in: .horizontal) {
-                        if let howTo, Status.isWait(worker.doing) { HStack(spacing: 8) { says; Text(howTo).font(.system(size: 12)).foregroundStyle(Color.hint).lineLimit(1) } }
-                        says
-                    }
-                }
-                Spacer(minLength: 0)
-                time.frame(minWidth: 26, alignment: .trailing)
-                Text("Stop").modifier(Filled.Look(quiet: true)).accessibilityAddTraits(.isButton).accessibilityAction(.default, worker.stop)
-            }
-        }
+    private var compact: Bool {
+        if case .paused = worker.phase { !model.opened && !voice.listening && !typed } else { worker.phase == .working }
     }
 
-    private func says(_ now: Date) -> String { Status.working(worker.doing, waited: now.timeIntervalSince(model.doingAt), changing: model.changing) }
+    /// Paused until the user says so, and not for a moment because the pointer moved.
+    private var waits: Bool { worker.phase == .paused(goesOn: nil) }
 
-    /// How to change the task by voice, when that is set up.
-    private var howTo: String? { voice.model == .ready ? worker.setup.settings.talk.map { "Hold \($0.text) to change" } : nil }
+    // MARK: while it works
 
-    private var time: some View {
+    /// What it does, the way in to type, Speak, and Stop. An assistant's session has only Stop.
+    private var strip: some View {
+        Group {
+            if model.side {
+                let row = HStack(spacing: 0) {
+                    if bar.dockAtLeft { stop } else if speaks { speak(wide: false) }
+                    Spacer(minLength: 0)
+                    if !bar.dockAtLeft { stop } else if speaks { speak(wide: false) }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    if bar.dockAtTop { row }
+                    if worker.host == nil { entry(size: 11, lines: 2) } else { now(size: 11, lines: 2) }
+                    if waits { resume(wide: true) }
+                    if !bar.dockAtTop { row }
+                }.padding(.horizontal, edge).padding(.vertical, 8).frame(width: 136).fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: gap) {
+                    Face(mood: isPaused ? .paused : .working, size: 24)
+                    if worker.host == nil { entry(size: 13, lines: 1) } else { now(size: 13, lines: 1).frame(maxWidth: .infinity, alignment: .leading) }
+                    if waits { resume(wide: false) }  // on the far side of Speak, which stays where it was
+                    if speaks { speak(wide: true) }
+                    stop
+                }.padding(.leading, 12).padding(.trailing, edge).frame(width: Self.task, height: 44)
+            }
+        }.coordinateSpace(name: "taskDock")
+            .onChange(of: isPaused && !waits) { _, soon in if soon { AccessibilityNotification.Announcement("Paused. Resuming shortly.").post() } }
+    }
+
+    /// As wide as the composer of a task. Stop is as far from the edge of the screen in both, and Speak from Stop: they stay where they are when that opens.
+    private static let task = 480.0
+    private var edge: Double { model.side ? 10 : 6 }
+    private var gap: Double { model.side ? 4 : 8 }
+
+    private var speaks: Bool { voice.model == .ready && worker.host == nil }
+
+    /// The words are the way to the field. Dragged, they move the bar as the rest of it does.
+    private func entry(size: Double, lines: Int) -> some View {
+        Button(action: bar.change) {
+            VStack(alignment: .leading, spacing: 1) {
+                now(size: size, lines: lines)
+                Text(typed ? bar.inputWords : model.side ? "Add to task…" : "Add an instruction…").font(.system(size: size == 11 ? 11 : 12)).foregroundStyle(typed ? .primary : Color.hint).lineLimit(1)
+            }.frame(maxWidth: .infinity, maxHeight: model.side ? nil : .infinity, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("Add an instruction")
+            .accessibilityValue([isPaused ? waits ? "Paused" : "Paused, resuming shortly" : nil, step].compactMap { $0 }.joined(separator: ". ")).accessibilityHint("Pauses the task while you type.")
+    }
+
+    private func now(size: Double, lines: Int) -> some View {
         TimelineView(.periodic(from: worker.started, by: 1)) { t in
-            Text(Duration.seconds(max(0, Int(t.date.timeIntervalSince(worker.started) + 0.1))).formatted(.time(pattern: .minuteSecond))).font(.system(size: 12).monospacedDigit()).foregroundStyle(Color.hint)
+            line(t.date, size: size, lines: model.side && isPaused ? 1 : lines)
         }
     }
+
+    private func line(_ now: Date, size: Double, lines: Int) -> some View {
+        let text = switch worker.phase {
+        case .paused(let left?): "Resuming in \(left) s"
+        case .paused: "Paused"
+        default: Status.working(worker.doing, waited: now.timeIntervalSince(model.doingAt), changing: model.changing)
+        }
+        return Text(text).font(.system(size: size, weight: .medium)).lineLimit(lines).help(step ?? text)
+    }
+
+    /// The step it is or was at, if there is one to name.
+    private var step: String? {
+        guard isPaused else { return worker.doing.isEmpty ? nil : worker.doing }
+        let all = Status.paused(worker.doing), sign = "Paused at: "
+        return all.hasPrefix(sign) ? String(all.dropFirst(sign.count)) : nil
+    }
+
+    private func speak(wide: Bool) -> some View {
+        Button(action: bar.listen) { compact && !wide ? voiceLabel(nil, "Speak", width: 54) : voiceLabel("mic.fill", wide ? "Speak" : nil) }.buttonStyle(.plain)
+            .help(worker.setup.settings.talk.map { "Speak, or hold \($0.text)" } ?? "Speak").accessibilityLabel("Speak")
+            .accessibilityHint(worker.busy ? "Pauses the task and starts the microphone." : "Starts the microphone.")
+    }
+
+    /// Where Speak is once there is a speech model. What was typed stays.
+    private var setUpVoice: some View {
+        Button { bar.settings(.voice) } label: {
+            let narrow = model.side && isPaused
+            voiceLabel(narrow ? nil : "mic.fill", "Set Up Voice", width: narrow ? 92 : 110)
+        }.buttonStyle(.plain).help("Download voice input to speak to Hansom").accessibilityLabel("Set up voice")
+    }
+
+    /// Where Speak was. It ends the recording, and the words are there to read and edit before they are sent.
+    @ViewBuilder private var finish: some View {
+        if voice.transcribing {
+            ProgressView().controlSize(.small).frame(width: 86, height: Self.tall).background(Capsule().fill(.primary.opacity(0.1)))
+                .accessibilityElement(children: .ignore).accessibilityLabel("Transcribing")
+        } else {
+            Button(action: bar.finishRecording) { voiceLabel(nil, "Done", dark: true) }.buttonStyle(.plain)
+                .help("Stop listening and show the text").accessibilityLabel("Done speaking").accessibilityHint("Stops the microphone. You can edit the text before you send it.")
+        }
+    }
+
+    /// Both are as wide, so the second click is where the first was.
+    private func voiceLabel(_ sign: String?, _ text: String?, dark: Bool = false, width: Double? = nil) -> some View {
+        HStack(spacing: 5) {
+            if let sign { Image(systemName: sign).font(.system(size: 14, weight: .semibold)) }
+            if let text { Text(text).font(.system(size: 13, weight: .medium)) }
+        }.foregroundStyle(dark ? Color.grey(1, dark: 0.11) : .primary)
+            .frame(width: width ?? (text != nil ? 86 : 30), height: Self.tall)
+            .background(Capsule().fill(dark ? Color.grey(0.11, dark: 1) : .primary.opacity(0.1))).contentShape(Rectangle())
+    }
+
+    private static let tall = 30.0
+
+    /// The worker takes the click on it while the task works, so it must know where it is.
+    private var stop: some View {
+        Button(action: worker.stop) {
+            Text(bar.stopKeyHint ? "Stop  Esc" : "Stop").font(.system(size: 13, weight: .medium)).lineLimit(1)
+                .frame(width: model.side ? 58 : 78, height: Self.tall).background(Capsule().fill(.primary.opacity(0.1))).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(worker.host == nil ? "Stop the task" : "End the session").accessibilityLabel(worker.host == nil ? "Stop task" : "End assistant session")
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("taskDock")) }) { bar.stopInDock = $0 }
+    }
+
+    /// Dark only when Return does it.
+    private func resume(wide: Bool) -> some View {
+        Button(action: bar.continueTask) { Text(bar.pauseKeyHints ? "Resume  ↩" : "Resume").frame(maxWidth: wide ? .infinity : nil) }
+            .buttonStyle(Filled(quiet: !bar.pauseKeyHints, wide: wide)).disabled(worker.correctionProblem != nil)
+            .accessibilityLabel("Resume task")
+    }
+
+    // MARK: after it
 
     /// A click anywhere but on the x brings the answer back.
     @ViewBuilder private var folded: some View {
@@ -1234,58 +1337,9 @@ struct BarView: View {
     private var line: String {
         let all: String = switch worker.phase {
         case .answer(let text, _), .submitted(let text, _), .problem(let text, _, _): text
-        default: worker.earlier ?? ""
+        default: "Task stopped."
         }
-        return Answer.plain(all).split(separator: "\n").first.map(String.init) ?? ""
-    }
-
-    @ViewBuilder private func paused(_ goesOn: Int?) -> some View {
-        let says = goesOn.map { "Continues in \($0) s" } ?? "Paused", at = stoppedAt
-        if model.side {
-            docked(paused: true) {
-                if goesOn != nil { step(says, lines: 1, pale: true) } else if let at { step(at, lines: 2, pale: true).help(at) }
-                Button(action: bar.change) { Text("Change…").frame(maxWidth: .infinity) }.buttonStyle(Filled(quiet: true, wide: true))
-                Button(action: bar.continueTask) { Text(bar.pauseKeyHints ? "Continue  ↩" : "Continue").frame(maxWidth: .infinity) }.buttonStyle(Filled(wide: true))
-            }
-        } else {
-            small {
-                Face(mood: .paused, size: 22)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(says).font(.system(size: at == nil ? 13 : 12, weight: .medium).monospacedDigit()).lineLimit(1)
-                    if let at { step(at, lines: 1, pale: true).help(at) }
-                }
-                Spacer(minLength: 0)
-                Button("Change…", action: bar.change).buttonStyle(Filled(quiet: true))
-                Button(bar.pauseKeyHints ? "Continue  ↩" : "Continue", action: bar.continueTask).buttonStyle(Filled())
-                Button(bar.pauseKeyHints ? "Stop  Esc" : "Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
-            }
-        }
-    }
-
-    /// The step it was at, if there is one to name.
-    private var stoppedAt: String? {
-        let all = Status.paused(worker.doing), sign = "Paused at: "
-        return all.hasPrefix(sign) ? String(all.dropFirst(sign.count)) : nil
-    }
-
-    private func step(_ text: String, lines: Int, pale: Bool = false) -> some View {
-        Text(text).font(.system(size: 11, weight: pale ? .regular : .medium).monospacedDigit()).foregroundStyle(pale ? Color.hint : .primary).lineLimit(lines)
-    }
-
-    /// The row with Stop stays at the anchored edge when the step wraps or pause controls appear.
-    private func docked(paused: Bool, @ViewBuilder _ parts: () -> some View) -> some View {
-        let row = HStack(spacing: 0) {
-            if paused { step("Paused", lines: 1).fixedSize() } else { time.minimumScaleFactor(0.8) }
-            Spacer(minLength: 0)
-            Button(bar.pauseKeyHints ? "Stop  Esc" : "Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("taskDock")) }) { bar.stopInDock = $0 }
-        }.lineLimit(1)
-        return VStack(alignment: .leading, spacing: 4) {
-            if bar.dockAtTop { row }
-            parts()
-            if !bar.dockAtTop { row }
-        }.padding(.horizontal, 10).padding(.vertical, 9).frame(width: 116)
-            .fixedSize(horizontal: false, vertical: true).coordinateSpace(name: "taskDock")
+        return Answer.plain(AnswerSources(all).answer).split(separator: "\n").first.map(String.init) ?? ""
     }
 
     /// The pill of an answer at the side.
@@ -1293,20 +1347,23 @@ struct BarView: View {
         VStack(spacing: 0, content: parts).padding(.top, 11).padding(.bottom, 8).frame(width: 44, height: height)
     }
 
-    /// Always as wide, so that Stop stays under the pointer when a touched mouse pauses it.
     private func small(@ViewBuilder _ parts: () -> some View) -> some View {
         HStack(spacing: 8, content: parts).padding(.leading, 12).padding(.trailing, 4).frame(width: 430, height: 32)
     }
 
+    // MARK: the composer
+
+    /// A new task, a change and a follow-up are typed and said in the same place.
     private var full: some View {
         VStack(alignment: .leading, spacing: 10) {
             if replies && !worker.pointing.active {  // read first, then the field to answer in
                 // Between the face and the x, or under them; one view, so an answer that was scrolled stays where it is.
                 VStack(alignment: .leading, spacing: 10) { block; turnedOff }.frame(maxWidth: .infinity, alignment: .leading)
                     .padding(model.side ? EdgeInsets(top: 34, leading: 0, bottom: 0, trailing: 0) : EdgeInsets(top: 0, leading: indent, bottom: 0, trailing: 28))
-                    .overlay(alignment: .topLeading) { face }.overlay(alignment: .topTrailing) { icon("xmark", "Close", bar.leaveForGood).padding(.trailing, -6) }
+                    .overlay(alignment: bar.dockAtLeft ? .topTrailing : .topLeading) { face }.overlay(alignment: bar.dockAtLeft ? .topLeading : .topTrailing) { icon("xmark", "Close", bar.leaveForGood).padding(.horizontal, -6) }
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1).padding(.leading, -18).padding(.trailing, -14).padding(.vertical, 2)
             }
+            if isPaused, bar.dockAtTop { taskRow; pausedStep }
             if worker.pointing.active || !worker.pointing.message.isEmpty {
                 PointedItemRow(pointing: worker.pointing, canChangeTask: worker.canUsePointInTask, clear: bar.dismissPoint,
                                repick: bar.adjustPoint, searchImage: bar.searchPoint,
@@ -1315,40 +1372,9 @@ struct BarView: View {
                                    if worker.pointing.choosing { bar.showPicker() }
                                })
             }
+            if isPaused, let notice { Text(notice).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true).padding(.leading, 6) }
             if !worker.pointing.choosing, (!decides || worker.pointing.item != nil), !worker.pointing.armed || worker.pointing.preparing {
-                Beside(low: true) {
-                    HStack(alignment: .top, spacing: 10) {
-                        if !replies { face }
-                        if voice.listening { words } else {
-                            Field(text: Binding(get: { bar.input }, set: { bar.input = $0 }), hint: hint, most: Self.lines, send: bar.send)
-                                .background(alignment: .leading) { if bar.input.isEmpty { Text(hint).font(.system(size: 18)).foregroundStyle(Color.hint).fixedSize().accessibilityHidden(true) } }.padding(.vertical, 1)
-                        }
-                    }
-                    HStack(spacing: 2) {
-                        if !voice.listening, !worker.pointing.active {
-                            if worker.canChooseGuides, !worker.setup.settings.guides.allowed.isEmpty {
-                                GuidePicker(guides: worker.setup.settings.guides, settings: worker.setup.settings)
-                            }
-                            icon("scope", "Pick on Screen", bar.armPoint)
-                                .accessibilityHint("Draw a rectangle around what you want to ask about or find.")
-                        }
-                        if voice.listening { icon("mic.circle.fill", "Stop Listening", color: Color(nsColor: Face.amberColor)) { bar.heard(start: false) }.disabled(voice.transcribing) } else if !search, voice.model == .ready { icon("mic", "Speak", bar.listen) } else if !worker.pointing.active, worker.phase == .idle, !sends {
-                            icon("mic", "Set Up Voice…") { bar.settings(.voice) }
-                        }
-                        if worker.pointing.item != nil {
-                            Button(pointAction, action: bar.send).buttonStyle(Filled()).padding(.leading, 4)
-                                .help(worker.pointing.mode == .ask && worker.pointing.destination == .hansom && worker.setup.settings.filledIn ? "Ask using " + worker.setup.settings.guideProvider : pointAction)
-                                .disabled(worker.pointing.pending != nil || (worker.pointing.mode == .ask && worker.pointing.visual == nil) ||
-                                          ((worker.pointing.mode != .ask || worker.pointing.destination != .hansom) && bar.inputWords.isEmpty && !voice.listening))
-                        } else if sends { Button("Send") { voice.listening ? bar.heard(start: true) : bar.send() }.buttonStyle(Filled()).disabled(worker.pointing.pending != nil).padding(.leading, 4) } else if finished { Button("New Task", action: bar.new).buttonStyle(Filled(quiet: true)).padding(.horizontal, 4) }
-                        if !worker.pointing.active, worker.phase == .idle, !sends {
-                            if model.update { Button("Update") { NSApp.sendAction(#selector(App.showUpdates), to: NSApp.delegate, from: nil) }.buttonStyle(Filled(small: true)).padding(.horizontal, 4) }
-                            if model.recent { icon("clock.arrow.circlepath", "Recent", { bar.list(!bar.lists) }) }
-                            icon("gearshape", "Settings") { bar.settings(nil) }
-                        }
-                        if finished, !replies { icon("xmark", "Close", bar.leaveForGood) }
-                    }.padding(.trailing, finished || !sends ? -6 : 0)
-                }.padding(.leading, replies ? indent : 0)
+                composer.padding(.leading, replies ? indent : 0)
             }
             if worker.canChooseGuides, !worker.pointing.active, !worker.setup.settings.guides.selected.isEmpty {
                 GuideSelectionRow(guides: worker.setup.settings.guides, settings: worker.setup.settings)
@@ -1360,9 +1386,159 @@ struct BarView: View {
             }
             if !replies && !worker.pointing.active { block; turnedOff }
             if bar.lists { earlier }
+            if isPaused, !bar.dockAtTop { pausedStep; taskRow }
         }
-        .padding(.vertical, 14).padding(.leading, 18).padding(.trailing, 14).frame(width: model.side ? 340 : 600)
+        .padding(.vertical, 14).padding(.leading, isPaused ? 12 : 18).padding(.trailing, 14).frame(width: model.side ? 340 : isPaused ? Self.task : 600)
     }
+
+    // Two places that never move. The main one is Speak, then Done, then Send: click, talk, click, read, click.
+    // The corner is for everything else there is, for Stop while there is a task, and for the x while it listens.
+
+    /// The strip again, at the edge where that was.
+    private var taskRow: some View {
+        let tight = model.side && resumes
+        return HStack(spacing: gap) {
+            if bar.dockAtLeft { corner; primary; extra }
+            if !tight { Face(mood: mood, size: 24, calls: model.calls, hears: voice.hears, level: voice.level) }
+            VStack(alignment: .leading, spacing: 0) {
+                Text(voice.listening ? hearing : "Paused").font(.system(size: 13, weight: .medium)).minimumScaleFactor(0.85)
+                if let step, !tight { Text(step).font(.system(size: 12)).foregroundStyle(Color.hint).help(step) }
+            }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            if !bar.dockAtLeft { extra; primary; corner }
+        }.frame(height: Self.tall).padding(.leading, bar.dockAtLeft ? edge - 12 : 0).padding(.trailing, bar.dockAtLeft ? 0 : edge - 14)
+            .padding(bar.dockAtTop ? .top : .bottom, model.side ? -6 : -7)
+    }
+
+    /// At the side the buttons take the whole row: what Resume goes on with is next to it.
+    @ViewBuilder private var pausedStep: some View {
+        if model.side, resumes, let step { Text(step).font(.system(size: 12)).foregroundStyle(Color.hint).lineLimit(1).help(step).padding(.leading, 6) }
+    }
+
+    private var notice: String? { worker.correctionProblem ?? (model.unheard ? "Nothing was heard. Try again." : nil) }
+
+    /// The field grows away from the edge that the bar is at, so the buttons stay where they are.
+    @ViewBuilder private var composer: some View {
+        let lines = bar.dockAtTop ? VerticalAlignment.top : .bottom
+        if isPaused {
+            HStack(alignment: lines, spacing: 6) { field; HStack(spacing: 6) { tools }.padding(.vertical, Self.over) }.padding(.leading, 6).padding(.trailing, edge - 14)
+        } else if model.side {
+            let left = bar.dockAtLeft, row = HStack(spacing: 6) {
+                if left { corner; primary; extra; tools } else if !replies { face }
+                Spacer(minLength: 0)
+                if !left { tools; extra; primary; corner } else if !replies { face }
+            }.padding(.vertical, Self.over).padding(left ? .leading : .trailing, -4)
+            VStack(alignment: .leading, spacing: 10) {
+                if bar.dockAtTop { row }
+                field
+                if !bar.dockAtTop { row }
+            }
+        } else {
+            HStack(alignment: lines, spacing: 10) {
+                if !replies { face }
+                field
+                HStack(spacing: 6) { tools; extra; primary; corner }.padding(.vertical, Self.over).padding(.trailing, -4)
+            }
+        }
+    }
+
+    /// The buttons are taller than a line of text, and the bar is not.
+    private static let over = (24 - tall) / 2
+
+    private var field: some View {
+        Group {
+            if voice.listening { words } else {
+                Field(text: Binding(get: { bar.input }, set: { bar.input = $0 }), hint: hint, most: Self.lines, send: bar.send)
+                    .background(alignment: .leading) { if bar.input.isEmpty { Text(hint).font(.system(size: 18)).foregroundStyle(Color.hint).fixedSize().accessibilityHidden(true) } }.padding(.vertical, 1)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var typed: Bool { !bar.inputWords.isEmpty }
+    private var resumes: Bool { waits && !typed && !voice.listening && !worker.pointing.active }
+
+    @ViewBuilder private var primary: some View {
+        if voice.listening { finish } else if worker.pointing.choosing || worker.pointing.armed { EmptyView() } else if typed || search { send } else if speaks { speak(wide: true) } else if worker.pointing.item != nil { send } else if worker.host == nil { setUpVoice }
+    }
+
+    @ViewBuilder private var corner: some View {
+        let wide = isPaused ? model.side ? 58.0 : 78 : 30
+        if voice.listening {
+            Button(action: bar.drop) {
+                Group { if isPaused { Text("Cancel") } else { Image(systemName: "xmark") } }.font(.system(size: 13, weight: isPaused ? .medium : .semibold)).frame(width: wide, height: Self.tall)
+                    .background(Capsule().fill(.primary.opacity(0.1))).contentShape(Rectangle())
+            }.buttonStyle(.plain).help("Cancel recording").accessibilityLabel("Cancel recording")
+        } else if isPaused { stop } else if !worker.pointing.active, worker.phase == .idle || finished { more } else { Color.clear.frame(width: wide, height: Self.tall) }
+    }
+
+    /// Next to the main one while nothing is typed: the task goes on as it was, or the picture goes without words.
+    @ViewBuilder private var extra: some View {
+        if resumes { resume(wide: false) } else if worker.pointing.item != nil, worker.pointing.mode == .ask, speaks, !typed, !voice.listening, !worker.pointing.choosing { send }
+    }
+
+    /// A part of the screen, and once something is typed, more of it by voice.
+    @ViewBuilder private var tools: some View {
+        if !voice.listening {
+            if isPaused, !worker.pointing.active {  // else it is under More
+                Button(action: bar.armPoint) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "scope").font(.system(size: 15, weight: .semibold))
+                        if !model.side { Text("Point").font(.system(size: 13, weight: .medium)) }
+                    }.foregroundStyle(Color.hint).frame(minWidth: 30).frame(height: Self.tall).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Point at part of the screen").accessibilityLabel("Point at part of the screen")
+                    .accessibilityHint("Draw a rectangle around what you want to ask about or find.")
+            }
+            if typed, !search {
+                if speaks { speak(wide: false) } else if worker.host == nil, !worker.pointing.active { setUpVoice }
+            }
+        }
+    }
+
+    private var send: some View {
+        let point = worker.pointing.item != nil, text = point ? pointAction : "Send"
+        return Button(action: bar.send) { Text(text).frame(minWidth: 62) }.buttonStyle(Filled(tall: true))
+            .help(point && worker.pointing.mode == .ask && worker.pointing.destination == .hansom && worker.setup.settings.filledIn ? "Ask using " + worker.setup.settings.guideProvider : text)
+            .disabled(worker.pointing.pending != nil || point && (worker.pointing.mode == .ask && worker.pointing.visual == nil ||
+                      (worker.pointing.mode != .ask || worker.pointing.destination != .hansom) && !typed))
+    }
+
+    /// What is not for this task, and not needed to read its answer.
+    private var more: some View {
+        let guides = worker.setup.settings.guides, connection = worker.setup.settings.guideConnection
+        return Menu {
+            Button("Ask About Part of the Screen…", action: bar.armPoint)
+            Divider()
+            if finished {
+                Button("New Task", action: bar.new)
+                if worker.earlier != nil, !answered { Button("Last Answer", action: worker.showLast) }
+            }
+            if worker.phase == .idle, model.recent { Button(bar.lists ? "Hide Recent" : "Recent") { bar.list(!bar.lists) } }
+            if worker.canChooseGuides, !guides.allowed.isEmpty {
+                Menu("Task Guides") {
+                    ForEach(guides.allowed) { guide in
+                        Toggle(guide.name, isOn: Binding { guides.choices(for: connection).contains { $0.id == guide.id } } set: { _ in guides.toggle(guide.id, for: connection) })
+                    }
+                }
+            }
+            if answered, let task = worker.task, task.log != nil {
+                Divider()
+                Toggle("Good Answer", isOn: Binding { task.good == true } set: { worker.vote($0 ? true : nil) })
+                Menu("Bad Answer") {
+                    ForEach(["Wrong answer", "Not finished", "Too slow"], id: \.self) { why in Button(why) { worker.vote(false, why: why) } }
+                }
+            }
+            Divider()
+            Button("Usage…") { bar.usage(finished ? worker.task : nil) }
+            if model.update { Button("Update Hansom…") { NSApp.sendAction(#selector(App.showUpdates), to: NSApp.delegate, from: nil) } }
+            Button("Settings…") { bar.settings(nil) }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.hint).frame(width: 30, height: Self.tall).contentShape(Rectangle())
+                .overlay(alignment: .topTrailing) { if model.update { Circle().fill(Color(nsColor: Face.amberColor)).frame(width: 7, height: 7).padding(3) } }
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().disabled(voice.listening)
+            .help("More").accessibilityLabel("More").accessibilityValue(model.update ? "Update available" : "")
+            .onChange(of: connection) { guides.providerChanged(to: connection) }
+    }
+
+    private var answered: Bool { if case .answer = worker.phase { true } else { false } }
 
     private var earlier: some View {
         VStack(spacing: 4) {
@@ -1430,8 +1606,7 @@ struct BarView: View {
     /// There is something to read before the next words.
     private var replies: Bool {
         switch worker.phase {
-        case .answer, .submitted, .problem: true
-        case .stopped: worker.earlier != nil
+        case .answer, .submitted, .problem, .stopped: true
         default: false
         }
     }
@@ -1442,16 +1617,18 @@ struct BarView: View {
         }
     }
 
+    private var hearing: String { voice.transcribing ? "Transcribing…" : voice.hears ? "Listening…" : "Starting microphone…" }
+
     /// While the user speaks, where they would type.
     private var words: some View {
-        let status = voice.transcribing ? "Transcribing…" : voice.hears ? "Listening…" : "Starting microphone…"
+        let status = isPaused ? hint : hearing  // in a task the row with its buttons says it
         return Fits(most: Self.lines, end: true) {
             Text(bar.input.isEmpty ? status : bar.input).font(.system(size: 18)).foregroundStyle(bar.input.isEmpty ? Color.hint : Color(nsColor: .textColor))
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-        }.frame(idealWidth: Field.ideal).offset(y: -0.5).padding(.vertical, 1).contentShape(Rectangle()).onTapGesture {
+        }.onChange(of: voice.transcribing) { _, on in if on { AccessibilityNotification.Announcement("Transcribing").post() } }.frame(idealWidth: Field.ideal).offset(y: -0.5).padding(.vertical, 1).contentShape(Rectangle()).onTapGesture {
             bar.makeKey()
-            bar.heard(start: false)
-        }.accessibilityHint("Press Return to send, or click to edit.")
+            bar.finishRecording()
+        }.accessibilityHint("Press Return to finish, then edit or send.")
     }
 
     /// Eight, as high as in the field.
@@ -1460,17 +1637,16 @@ struct BarView: View {
     /// Only the question, or a typed "no" would be a new task.
     private var decides: Bool { if case .asking = worker.phase { !voice.listening && (model.text.isEmpty || !model.opened) } else { false } }
 
-    /// Something is typed, and there is no row with a Send of its own.
+    /// What Send does with a picture.
     private var pointAction: String {
         switch worker.pointing.mode {
         case .ask: return worker.pointing.destination == .hansom ? "Ask" : "Open chat"
         case .search: return "Search Google"
         case .edit: return "Preview edit"
-        case .task: return "Resume"
+        case .task: return "Send"
         }
     }
     private var search: Bool { worker.pointing.item != nil && worker.pointing.mode == .search }
-    private var sends: Bool { !isPaused && (voice.listening || !bar.inputWords.isEmpty) }
     private var isPaused: Bool { if case .paused = worker.phase { true } else { false } }
 
     private var finished: Bool { !worker.busy && worker.phase != .idle }
@@ -1493,19 +1669,14 @@ struct BarView: View {
             return worker.goesOn ? "Ask a follow-up" : "What should I do on your Mac?"
         case .problem: return "Ask again, or something else"
         case .submitted, .stopped: return "What next?"
-        default: return "Add or change something"
+        default: return "Add an instruction"
         }
     }
 
     @ViewBuilder private var block: some View {
         switch worker.phase {
-        case .idle, .working: EmptyView()
-        case .stopped: if let earlier = worker.earlier { answer(earlier) } else { row("Stopped.") {} }  // also when the request is back in the field
-        case .paused:
-            row(waits) {
-                Button(bar.inputWords.isEmpty && !voice.listening ? (bar.pauseKeyHints ? "Continue  ↩" : "Continue") : "Send") { voice.listening ? bar.heard(start: true) : bar.send() }.buttonStyle(Filled()).disabled(worker.pointing.pending != nil || worker.correctionProblem != nil && bar.inputWords.isEmpty)
-                Button(bar.pauseKeyHints ? "Stop  Esc" : "Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
-            }
+        case .idle, .working, .paused: EmptyView()
+        case .stopped: row("Task stopped.") {}
         case .asking(let words):
             if let request = worker.pendingQuestion {
                 let hasKeyboard = model.reviewedQuestion == request
@@ -1513,8 +1684,8 @@ struct BarView: View {
                 let yes = worker.host == nil ? "Yes" : "Allow Access"
                 asks(words) {
                     HStack(spacing: 8) {
-                        Button(hasKeyboard ? no + "  Esc" : no) { bar.answerButton(false, for: request) }.buttonStyle(Filled(quiet: true))
-                        Button(hasKeyboard ? yes + "  ↩" : yes) { bar.answerButton(true, for: request) }.buttonStyle(Filled(quiet: !hasKeyboard))
+                        Button(hasKeyboard ? no + "  Esc" : no) { bar.answerButton(false, for: request) }.buttonStyle(Filled(quiet: true, tall: true))
+                        Button(hasKeyboard ? yes + "  ↩" : yes) { bar.answerButton(true, for: request) }.buttonStyle(Filled(quiet: !hasKeyboard, tall: true))
                     }
                 }
             }
@@ -1525,17 +1696,9 @@ struct BarView: View {
         case .problem(let text, let fix, let cells):
             row(text) {
                 if cells != nil { copyCells }
-                if worker.earlier != nil { Button("Last Answer", action: worker.showLast).buttonStyle(Filled(quiet: true)) }
                 solve(fix)
             }
         }
-    }
-
-    private var waits: String {
-        if let problem = worker.correctionProblem { return problem }
-        if let redirect = model.redirect, let left = redirect.left { return Status.sends(left, rests: redirect.rests) }
-        if model.redirect != nil { return model.held ? "Paused. Let go to change the task." : "Paused. Reading the last words." }
-        return model.unheard ? "Paused. Nothing was heard." : Status.paused(worker.doing)
     }
 
     private var copyCells: some View {
@@ -1546,7 +1709,7 @@ struct BarView: View {
 
     private func answer(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Answer(text: text, most: bar.tallest)
+            SourcedAnswer(text: text, most: bar.tallest, opened: $model.sources)
             Group {
                 if case .answer = worker.phase, bar.cells != nil {
                     HStack {
@@ -1554,44 +1717,15 @@ struct BarView: View {
                         Spacer(minLength: 4)
                         copyCells
                     }
-                } else if case .answer = worker.phase, model.asksWhy {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 0) { Text("What went wrong?").fixedSize().padding(.trailing, 8); whys; Spacer(minLength: 0); signs(text) }
-                        whys
-                    }
                 } else {
                     HStack(spacing: 0) {
-                        if case .answer = worker.phase, let task = worker.task { took(task) }
-                        if case .stopped = worker.phase { Text("Stopped. This is the last answer.") }
+                        if let task = worker.task { took(task) }
                         Spacer(minLength: 0)
-                        signs(text)
+                        Button(model.copied ? "Copied" : "Copy") { bar.copy(text) }.buttonStyle(Filled(quiet: true, small: true)).accessibilityLabel(model.copied ? "Copied" : "Copy answer")
                     }
                 }
             }.font(.system(size: 12)).foregroundStyle(Color.hint).frame(height: 24).padding(.trailing, -6)
         }.padding(.top, model.side ? 0 : 4)
-    }
-
-    private var whys: some View {
-        HStack(spacing: 5) {
-            ForEach(["Wrong answer", "Not finished", "Too slow"], id: \.self) { why in
-                Button(why) {
-                    worker.vote(false, why: why)
-                    model.asksWhy = false
-                }.buttonStyle(Filled(quiet: true, small: true))
-            }
-        }
-    }
-
-    @ViewBuilder private func signs(_ text: String) -> some View {
-        Button { bar.copy(text) } label: {
-            Image(systemName: model.copied ? "checkmark" : "doc.on.doc").font(.system(size: 12)).frame(width: 24, height: 24).contentShape(Rectangle())
-        }.buttonStyle(.plain).help("Copy Answer").accessibilityLabel(model.copied ? "Copied" : "Copy Answer")
-        if case .answer = worker.phase, let task = worker.task, task.log != nil {
-            Votes(good: task.good) { good in
-                worker.vote(good)
-                model.asksWhy = good == false
-            }
-        }
     }
 
     /// Point at it for the details, click it for all tasks.
@@ -1607,8 +1741,8 @@ struct BarView: View {
 
     @ViewBuilder private func solve(_ fix: Worker.Fix?) -> some View {
         switch fix {
-        case .page(let page): Button("Settings…") { bar.settings(page) }.buttonStyle(Filled())
-        case .allow(let what): Button("Allow…") { worker.setup.allowed ? Setup.open(what) : bar.settings(nil) }.buttonStyle(Filled())  // while one is missing, Hansom's own window leads there
+        case .page(let page): Button("Settings…") { bar.settings(page) }.buttonStyle(Filled(quiet: typed || voice.listening))
+        case .allow(let what): Button("Allow…") { worker.setup.allowed ? Setup.open(what) : bar.settings(nil) }.buttonStyle(Filled(quiet: typed || voice.listening))  // while one is missing, Hansom's own window leads there
         case nil: EmptyView()
         }
     }
@@ -1654,9 +1788,9 @@ struct BarView: View {
         }.padding(.leading, sign == nil && !replies ? indent : 0)
     }
 
-    private func icon(_ sign: String, _ name: String, color: Color = .hint, _ action: @escaping () -> Void) -> some View {
+    private func icon(_ sign: String, _ name: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: sign).font(.system(size: 12, weight: .semibold)).foregroundStyle(color).frame(width: 24, height: 24).contentShape(Rectangle())
+            Image(systemName: sign).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.hint).frame(width: 24, height: 24).contentShape(Rectangle())
         }.buttonStyle(.plain).help(name).accessibilityLabel(name)
     }
 }
@@ -1867,15 +2001,15 @@ struct Answer: NSViewRepresentable {
 
 /// The system's own buttons turn gray in a window without the keyboard, and the bar mostly has none.
 struct Filled: ButtonStyle {
-    var quiet = false, small = false, red = false, wide = false
-    func makeBody(configuration c: Configuration) -> some View { c.label.modifier(Look(quiet: quiet, small: small, red: red, wide: wide)).opacity(c.isPressed ? 0.7 : 1) }
+    var quiet = false, small = false, red = false, wide = false, tall = false
+    func makeBody(configuration c: Configuration) -> some View { c.label.modifier(Look(quiet: quiet, small: small, red: red, wide: wide, tall: tall)).opacity(c.isPressed ? 0.7 : 1) }
 
     struct Look: ViewModifier {
-        var quiet: Bool, small = false, red = false, wide = false
+        var quiet: Bool, small = false, red = false, wide = false, tall = false
 
         func body(content: Content) -> some View {
             content.font(.system(size: small ? 11 : 13, weight: .medium)).foregroundStyle(red ? Color.white : quiet ? .primary : .grey(1, dark: 0.11))
-                .padding(.horizontal, small ? 9 : 12).frame(height: small ? 20 : 24).fixedSize(horizontal: !wide, vertical: true)
+                .padding(.horizontal, small ? 9 : 12).frame(height: small ? 20 : tall ? 30 : 24).fixedSize(horizontal: !wide, vertical: true)
                 .background(Capsule().fill(red ? Color(red: 0.8, green: 0.13, blue: 0.11) : quiet ? .primary.opacity(0.1) : .grey(0.11, dark: 1))).contentShape(Rectangle())
         }
     }

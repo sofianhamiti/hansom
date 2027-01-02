@@ -144,24 +144,28 @@ fn cell_answer(text: &str) -> Option<&str> {
     text.strip_prefix("```tsv\n")?.strip_suffix("\n```")
 }
 
-/// The answer with the quotes that it names as [1], [1, 3] or [1–3], each with its page. A number without a quote goes.
+/// The answer with the quotes that it names as `[^1]`, `[^1, 3]` or `[^1–3]`, each with its page. A number without a quote goes.
+/// Code and all other brackets are of the text. The Mac app reads this form (AnswerSources.swift).
 fn proven(answer: &str, quotes: &[Quote]) -> String {
-    static NAMED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r" ?\[(\d+(?:[-–]\d+)?(?:, ?\d+(?:[-–]\d+)?)*)\]").expect("a valid pattern"));
-    if quotes.is_empty() || cell_answer(answer).is_some() {
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        let code = r"(?s:```.*?```)|``[^\n]*?``|`[^`\n]*`";
+        let named = r" ?\[\^(\d+(?:[-–]\d+)?(?:, ?\^?\d+(?:[-–]\d+)?)*)\]";
+        Regex::new(&format!("{code}|{named}")).expect("a valid pattern")
+    });
+    if cell_answer(answer).is_some() {
         return answer.into();
     }
     let mut used: Vec<&Quote> = vec![];
     let mut out = NAMED
         .replace_all(answer, |c: &Captures<str>| {
             let range = |part: &str| {
+                let part = part.trim().trim_start_matches('^');
                 let (from, to) = part.split_once(['-', '–']).unwrap_or((part, part));
                 let (from, to) = (from.trim().parse::<usize>().ok()?, to.trim().parse::<usize>().ok()?);
-                (1 <= from && to <= quotes.len() && (from < to || from == to && !part.contains(['-', '–'])))
-                    .then_some(from..=to)
+                (1 <= from && from <= to).then_some(from..=to.min(quotes.len()))
             };
-            let Some(all) = c[1].split(',').map(range).collect::<Option<Vec<_>>>() else {
-                return c[0].to_string(); // a year or a number of the text
+            let Some(all) = c.get(1).and_then(|m| m.as_str().split(',').map(range).collect::<Option<Vec<_>>>()) else {
+                return c[0].to_string(); // code, or something like [^0-9]
             };
             let mut shown = String::new();
             for q in all.into_iter().flatten().map(|n| &quotes[n - 1]).filter(|q| !q.text.is_empty()) {
@@ -169,7 +173,7 @@ fn proven(answer: &str, quotes: &[Quote]) -> String {
                 if at == used.len() {
                     used.push(q);
                 }
-                shown += &format!(" [{}]", at + 1);
+                shown += &format!(" [^{}]", at + 1);
             }
             shown
         })
@@ -1294,6 +1298,11 @@ impl Harness {
         };
         match verdict {
             Verdict::Run => {}
+            Verdict::NeedsTarget => {
+                let state = app.state.borrow();
+                let name = if state.app.is_empty() { "the app" } else { &state.app };
+                return self.over(format!("Hansom couldn’t check the next step in {name}, so it stopped. Do that step yourself, then tell Hansom what comes next."));
+            }
             Verdict::Never(why) => {
                 return self.over(format!("Stopped at “{}”: {why}. Hansom never runs these.", cut(&c.raw, 80)));
             }
@@ -1533,7 +1542,9 @@ impl Harness {
                 if error.starts_with("insert_unconfirmed") {
                     Self::wrote(&mut self.r.borrow_mut(), c.text()); // a later Return or Send can include it
                     let Some((at, target)) = posted.filter(|at| at.is_finite() && *at >= 0.0).zip(insert_target) else {
-                        return self.over("The insert was sent once. Hansom could not verify the original window after it. Check the selection before continuing.");
+                        return self.over(
+                            "Hansom sent the text once, but can’t tell if it is there. Check before you try again.",
+                        );
                     };
                     // Require an overview on the very next turn, even when the planner did not ask for one.
                     // A frame still on its way when the result arrived cannot verify the write.
@@ -2600,7 +2611,7 @@ impl Harness {
         let answer = result.as_deref().unwrap_or("");
         let mut seen: HashSet<_> = m.deliveries.iter().flat_map(|d| d.notes.iter().cloned()).collect();
         for d in &m.deliveries {
-            let action = if d.acknowledged { "Pressed" } else { "Delivery was not confirmed for" };
+            let action = if d.acknowledged { "Pressed" } else { "Hansom could not confirm that it pressed" };
             let details = match d.submission {
                 Submission::First => d.form.sent_edits(),
                 Submission::Additional => format!(" after your approval{}", d.form.sent_edits()),
@@ -2619,23 +2630,19 @@ impl Harness {
                 UnsentReason::Approved => "An approved additional",
                 UnsentReason::Stale => "A planned",
                 UnsentReason::Declined => {
-                    lines.push(format!(
-                        "You declined another submission of {} with {}.",
-                        u.form.target(),
-                        u.form.values()
-                    ));
+                    lines.push(format!("You said no to another {} with {}.", u.form.target(), u.form.values()));
                     continue;
                 }
             };
             lines.push(format!(
-                "{action} {} was not sent. Its target or values could not be confirmed.",
+                "{action} {} was not sent, because Hansom could not confirm the button or the values.",
                 u.form.target()
             ));
         }
         let cells = cell_answer(answer).map(String::from);
         for text in m.seen_notes.iter().chain(m.quotes.iter().map(|q| &q.text)) {
             if !text.is_empty() && seen.insert(text.clone()) {
-                lines.push(format!("Observed on screen: {text}"));
+                lines.push(format!("On the screen: {text}"));
             }
         }
         let r = self.r.borrow();
@@ -2646,10 +2653,10 @@ impl Harness {
             && !bare_after_recap
             && (r.formatting_result || r.unverified_result || result.is_ok() && !generic_answer(answer))
         {
-            lines.push("An unverified answer was omitted.".into());
+            lines.push("Hansom left out part of the answer, because it could not check it.".into());
         }
         if !m.deliveries.is_empty() {
-            lines.push("Storage is unverified. Check the app before asking Hansom to save again.".into());
+            lines.push("Hansom can’t tell if it was saved. Check the app before you save again.".into());
         }
         (false, self.shown(lines.join("\n")), cells)
     }
@@ -3652,10 +3659,10 @@ mod tests {
             assert!(did == Did::Ok);
             let (ok, text, _) = h.outcome(Ok("All records saved.".into()));
             assert!(!ok && text.contains("First") && text.contains("Second") && text.contains(status));
-            assert_eq!(text.contains("declined"), !allow);
+            assert_eq!(text.contains("said no"), !allow);
             assert!(!text.contains("All records saved."));
             let (ok, text, cells) = h.outcome(Ok("```tsv\na\tb\n```".into()));
-            assert!(!ok && text.contains("unverified") && cells.as_deref() == Some("a\tb") && !text.contains('`'));
+            assert!(!ok && text.contains("can’t tell") && cells.as_deref() == Some("a\tb") && !text.contains('`'));
         }
     }
 
@@ -3688,7 +3695,7 @@ mod tests {
         assert!(
             text.contains("City = Quill")
                 && text.contains("Country = Testperson")
-                && text.contains("Observed on screen: Created New Contact!")
+                && text.contains("On the screen: Created New Contact!")
         );
         assert_eq!(text.matches("Created New Contact!").count(), 1);
         assert!(!text.contains("Invented") && !text.contains("lists the contact"));
@@ -3750,7 +3757,7 @@ mod tests {
         }
         assert!(h.step(&save, &second, Some(&b)).await == Did::No);
         assert!(h.m.borrow().deliveries[1].submission == Submission::Additional);
-        assert!(h.outcome(Ok("Done".into())).1.contains("You declined another submission of"));
+        assert!(h.outcome(Ok("Done".into())).1.contains("You said no to another"));
     }
 
     #[tokio::test]
@@ -3785,9 +3792,7 @@ mod tests {
         );
         assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 3);
         let (_, receipt, _) = h.outcome(Ok("".into()));
-        for expected in
-            ["My travel plan", "Rome", "Graz", "differing", "Check the app before asking Hansom to save again"]
-        {
+        for expected in ["My travel plan", "Rome", "Graz", "differing", "Check the app before you save again"] {
             assert!(receipt.contains(expected), "{receipt}");
         }
         assert!(h.m.borrow().submitted_only()); // A linked page alone cannot establish storage failure.
@@ -3862,7 +3867,7 @@ mod tests {
             );
             assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 1);
             let (_, receipt, _) = h.outcome(Ok("Saved".into()));
-            assert!(receipt.contains(if allow { "was not sent" } else { "You declined" }));
+            assert!(receipt.contains(if allow { "was not sent" } else { "You said no" }));
             assert!(!receipt.contains("Pressed"));
             *h.m.borrow_mut() = Memory::after(Vec::new());
             h.m.borrow_mut().tell("Save this in a new conversation.", false);
@@ -3948,8 +3953,8 @@ mod tests {
             let done = Cmd { raw: "done".into(), what: Do::Done(String::new()) };
             assert!(h.step(&done, &f, Some(&list)).await == Did::Ok);
             let receipt = h.outcome(Ok(String::new())).1;
-            assert_eq!(receipt.contains("was omitted"), omitted, "{receipt}");
-            assert!(receipt.contains("Storage is unverified"));
+            assert_eq!(receipt.contains("left out part"), omitted, "{receipt}");
+            assert!(receipt.contains("can’t tell if it was saved"));
         }
     }
 
@@ -3973,8 +3978,8 @@ mod tests {
         let cmd = Cmd { raw: "done result".into(), what: Do::Result("Saved!".into()) };
         assert!(h.step(&cmd, &f, Some(&l)).await == Did::Ok);
         let (_, answer, _) = h.outcome(Ok("Saved!".into()));
-        assert!(!answer.contains("Saved!") && answer.contains("was not sent") && answer.contains("omitted"));
-        assert!(answer.ends_with("Storage is unverified. Check the app before asking Hansom to save again."));
+        assert!(!answer.contains("Saved!") && answer.contains("was not sent") && answer.contains("left out part"));
+        assert!(answer.ends_with("Hansom can’t tell if it was saved. Check the app before you save again."));
         let mut m = h.m.borrow_mut();
         m.answer = Some((false, "Previous delivery".into()));
         m.answer_cells = Some("old cells".into());
@@ -4088,7 +4093,7 @@ mod tests {
         assert!(did == Did::No && h.m.borrow().deliveries.len() == 5);
         assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 9);
         let (_, receipt, _) = h.outcome(Ok(String::new()));
-        assert!(receipt.contains("You declined another submission") && receipt.contains("City = Milan"), "{receipt}");
+        assert!(receipt.contains("You said no to another") && receipt.contains("City = Milan"), "{receipt}");
         assert!(!h.m.borrow().submitted_only());
     }
 
@@ -4129,7 +4134,7 @@ mod tests {
         assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 3);
         let receipt = h.outcome(Ok(String::new())).1;
         assert!(
-            receipt.contains("You declined") && receipt.contains("City = Rome") && !receipt.contains("Venice"),
+            receipt.contains("You said no") && receipt.contains("City = Rome") && !receipt.contains("Venice"),
             "{receipt}"
         );
     }
@@ -4301,13 +4306,16 @@ mod tests {
         let extra = Cmd { raw: "done result".into(), what: Do::Result("8.05 km".into()) };
         assert!(h.step(&extra, &app.newest().unwrap(), Some(&result)).await == Did::Ok);
         let (ok, outcome, _) = h.outcome(Ok("8.05 km".into()));
-        assert!(!ok && outcome.contains("8.05 km") && outcome.contains("unverified"));
+        assert!(!ok && outcome.contains("8.05 km") && outcome.contains("can’t tell"));
         h.r.borrow_mut().t = Turn::default();
         let absent = "14.496 km";
         let derived = Cmd { raw: "done result".into(), what: Do::Result(absent.into()) };
         assert!(h.step(&derived, &app.newest().unwrap(), Some(&result)).await == Did::Ok);
         let (_, outcome, _) = h.outcome(Ok(absent.into()));
-        assert!(!outcome.contains(absent) && outcome.contains("An unverified answer was omitted."));
+        assert!(
+            !outcome.contains(absent)
+                && outcome.contains("Hansom left out part of the answer, because it could not check it.")
+        );
     }
 
     #[tokio::test]
@@ -4413,7 +4421,7 @@ mod tests {
         let (ok, receipt, _) = h.outcome(Ok(evidence.into()));
         assert!(!ok && !h.m.borrow().submitted_only() && receipt.contains(reason));
         for value in evidence.lines() {
-            assert!(receipt.contains(&format!("Observed on screen: {value}")));
+            assert!(receipt.contains(&format!("On the screen: {value}")));
         }
         let cells = "Carson\tGross\r\n  ";
         assert!(h.step(&cmd(&format!("done cells {}", json!(cells))), &f, Some(&other)).await == Did::Ok);
@@ -4631,15 +4639,25 @@ mod tests {
         let q = |t: &str, u: Option<&str>| Quote { text: t.into(), url: u.map(Into::into) };
         let quotes = [q("", None), q("thin *walls*", Some("https://www.a.com/x")), q("Booked", None)];
         assert_eq!(
-            proven("Loft [3, 2]. Best [1] [2026] [so far] [2]", &quotes),
-            "Loft [1] [2]. Best [2026] [so far] [2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x#:~:text=thin%20%2Awalls%2A))"
+            proven("Loft [^3, 2]. Best [^1] [2026] [so far] [^2]", &quotes),
+            "Loft [^1] [^2]. Best [2026] [so far] [^2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x#:~:text=thin%20%2Awalls%2A))"
         );
-        assert_eq!(proven("items[0] and [1]", &[]), "items[0] and [1]");
         let body = |said: &str| proven(said, &quotes).split("\n\n**Exact").next().unwrap().to_string();
-        assert_eq!(body("Loft [2–3], [1-3], [1, 2-3]"), "Loft [1] [2], [1] [2], [1] [2]");
-        for text in
-            ["[3-2]", "[2-2]", "[0–2]", "[2–9]", "[2, 2020-2026]", "[1–99999999999999999999]", "```tsv\n[2–3]\n```"]
-        {
+        assert_eq!(body("Loft [^2–3], [^1-3], [^1, 2-3]"), "Loft [^1] [^2], [^1] [^2], [^1] [^2]");
+        assert_eq!(body("x in [1, 3], not [2], so [^2, ^3]"), "x in [1, 3], not [2], so [^1] [^2]");
+        // A number without a quote goes, also when there is none at all.
+        assert_eq!(body("Loft [^9], cheap [^3, 12] and big [^2–40]."), "Loft, cheap [^1] and big [^2] [^1].");
+        assert_eq!(proven("Loft [^1]. Use items[1].", &[]), "Loft. Use items[1].");
+        for text in [
+            "Use items[1]",
+            "The JSON array is [1].",
+            "Row [2] is empty",
+            "`a[^2]` and [the](x) [2](y)",
+            "[3-2]",
+            "[^0-9]",
+            "[^3-2]",
+            "```tsv\n[^2–3]\n```",
+        ] {
             assert_eq!(body(text), text);
         }
     }
