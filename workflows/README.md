@@ -1,22 +1,21 @@
 # What works with Hansom?
 
-| Status | Meaning |
-| --- | --- |
-| ✅ Works | This job passed three times in a row on the latest release without a manual step. |
-| 🟡 Early | It worked in fewer runs, on an older build, or with a manual step. |
-| ❌ Fails | A test of this job failed. |
-| ⚪ Untested | We have no live end-to-end result for this job. |
+**✓ Tested** · **- Limited or untested** · **~ Experimental**
 
-| | App | Job | What we know |
-| --- | --- | --- | --- |
-| 🟡 | Apple Notes | Check one item and leave the others alone | One run on 0.1.34, 26 seconds. |
-| 🟡 | Excel | Fill a selected 2 × 2 range | One run on 0.1.34. Hansom prepared the rows in 12 seconds. A person pasted them. |
-| 🟡 | Brave | Compare two facts on Wikipedia | Worked on 0.1.22. |
-| 🟡 | Brave | Fill and save a practice form | Worked on 0.1.22. See the repeat-save finding below. |
-| 🟡 | Calculator | Calculate a sum | Worked on 0.1.22. |
-| 🟡 | Finder | Ask before moving a file to the Trash | Asked on 0.1.22. |
-| ⚪ | TextEdit | Ask an assistant to replace selected text | Scripted edit tests passed. A live-model run is still unverified. |
-| ⚪ | Safari, Calendar, Preview, PowerPoint | Try a workflow in one of these apps | A first report is welcome. |
+Each mark applies to the task shown.
+
+| App | Status | Task and result |
+| --- | :---: | --- |
+| Apple Notes | ✓ | Checked only the middle item in a three-item checklist. One run on 0.1.34. |
+| Brave | ✓ | Compared two facts on Wikipedia on 0.1.22. |
+| Calculator | ✓ | Calculated a sum on 0.1.22. |
+| Finder | ✓ | Asked before moving a file to the Trash on 0.1.22. |
+| Excel | - | Prepared a 2 × 2 range on 0.1.34. A person pasted the values. |
+| Brave | - | Filled a practice form. The 0.1.34 and 0.1.35 helpers both repeated saves in automated browser tests. |
+| TextEdit | - | Selected-text edits passed scripted tests. A live-model run is still unverified. |
+| Numbers | - | A single-cell check ran. A 2 × 2 paste is still unverified. |
+| Safari, Calendar, Preview, PowerPoint | - | No live task result in this table. |
+| PDF.js | ~ | Tried an experimental app guide in headless Chromium. Both PDFs opened at the right page with and without the guide. |
 
 **Known issue in 0.1.34.** In headless tests, the released helper saved an unchanged schedule more than once in 3 of 10 runs and a room booking more than once in 2 of 3. The final data looked correct in every run. These buttons were labeled Save and did not ask for confirmation. We observed these repeats in an automated browser host.
 
@@ -54,7 +53,7 @@ These two were run with the [published 0.1.34](https://github.com/sofianhamiti/h
 | Apple Notes 4.13 | Mark only the middle one of three unchecked items as done | Passed in 26 seconds, with no manual step | It was a checklist of its own. A separate picture of the window showed only the middle item checked. Reading the note back another way found all three lines unchanged and in order. |
 | Excel 16.115.3 | Fill the already selected B2:C3 of an inventory with Pencil, 12 and Eraser, 5 | Manual paste required, after 12 seconds | Hansom returned the exact rows, separated by tabs, and asked for a manual paste. The saved workbook still had all four cells blank. After one manual paste, the saved workbook was opened again another way: it had the four values, the numbers as numbers, and the four cells checked around them were unchanged. The 12 seconds end where the manual paste begins. |
 
-One run shows that it can work, not how often it does. The table at the top is from an older build and stays as it was, also where it says that Notes was untested.
+The Notes and Excel results above each describe one run on 0.1.34.
 
 ## Try one and tell us
 
