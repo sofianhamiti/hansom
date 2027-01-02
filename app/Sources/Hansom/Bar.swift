@@ -45,8 +45,6 @@ class Bar: NSPanel, NSWindowDelegate {
         @Published var update = false
         /// The pointer is on the line that says how long it took.
         @Published var points = false
-        /// The answer whose sources are open.
-        @Published var sources: String?
     }
 
     /// Around a round button of 24 that is 14 from the edge; so one line is a capsule.
@@ -567,7 +565,7 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     func copy(_ answer: String, to board: NSPasteboard = .general) {
-        copyText(Answer.plain(AnswerSources(answer).answer), to: board)
+        copyText(Answer.plain(answer), to: board)
     }
 
     private func copyText(_ text: String, to board: NSPasteboard) {
@@ -1339,7 +1337,7 @@ struct BarView: View {
         case .answer(let text, _), .submitted(let text, _), .problem(let text, _, _): text
         default: "Task stopped."
         }
-        return Answer.plain(AnswerSources(all).answer).split(separator: "\n").first.map(String.init) ?? ""
+        return Answer.plain(all).split(separator: "\n").first.map(String.init) ?? ""
     }
 
     /// The pill of an answer at the side.
@@ -1709,7 +1707,7 @@ struct BarView: View {
 
     private func answer(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            SourcedAnswer(text: text, most: bar.tallest, opened: $model.sources)
+            Answer(text: text, most: bar.tallest)
             Group {
                 if case .answer = worker.phase, bar.cells != nil {
                     HStack {

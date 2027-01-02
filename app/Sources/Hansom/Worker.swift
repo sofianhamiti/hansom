@@ -676,7 +676,7 @@ final class Worker: ObservableObject {
         if let app = wants, steps > stepsBefore || !said.contains(app.deletingPathExtension().lastPathComponent) { wants = nil }
         if agent == nil {
             if case .answer(_, let cells) = p { (last, task) = ((said, talk, cells), done) }
-            say(said.isEmpty ? "Stopped" : Answer.styled(AnswerSources(said).answer).string)
+            say(said.isEmpty ? "Stopped" : Answer.styled(said).string)
         }
         (timer, phase) = (nil, p)
         ended()

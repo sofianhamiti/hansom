@@ -115,7 +115,7 @@ const FINDER: [&str; 3] = ["Finder", "访达", "فايندر"];
 const ASK_THEM: &str = "Ask one at most once per task, for a broad question when you do not know which pages to open. If the task names a site, go there; for a simple fact do a normal search. Write only the question, nothing from the user's files, mail or screen; when it waits in the field, press return. While the site is still writing, reply only wait 3000 (here wait is allowed). Note its best candidates as from the AI site, then open the real pages and check there what the answer depends on. In the answer flag what you could not confirm outside the AI site. If the site wants a sign-in or proof of being human, do a normal search.";
 
 /// For a picture the user pointed to: a chart, an error, a place, a product. The picture itself goes to no site.
-const LOOK_UP: &str = "Do what the user's own words ask about it, and only that. Search with the few words that set it apart. Results only point: open the pages behind them, the original source or maker first, and check there what the answer depends on. Name no source, seller or price from a page you did not open. On each page you use, quote the words that prove the point and put the quote's number after it: the number becomes the link, so write no web addresses. Say what you could not confirm or did not find. Never upload a picture. To find something that looks alike, use image results (open \"https://www.google.com/search?udm=2&q=WORDS\"). Only if they ask where to buy it or what it costs: shopping results help (open \"https://www.google.com/search?udm=28&q=WORDS\"). Quote the price, currency, variant, stock and delivery cost on each seller's own page. Give the original's price first, or say that it is unknown. Call an offer cheaper only when you read both prices for the same variant and currency, with delivery where it is shown; if delivery is unknown, say so. Call an item the same only when brand and name or model code match, else similar.";
+const LOOK_UP: &str = "Do what the user's own words ask about it, and only that. Search with the few words that set it apart. Results only point: open the pages behind them, the original source or maker first, and check there what the answer depends on. Name no source, seller or price from a page you did not open. On each page you use, quote the words that prove the point. In the answer, link the words of a point to the page it is from. Say what you could not confirm or did not find. Never upload a picture. To find something that looks alike, use image results (open \"https://www.google.com/search?udm=2&q=WORDS\"). Only if they ask where to buy it or what it costs: shopping results help (open \"https://www.google.com/search?udm=28&q=WORDS\"). Quote the price, currency, variant, stock and delivery cost on each seller's own page. Give the original's price first, or say that it is unknown. Call an offer cheaper only when you read both prices for the same variant and currency, with delivery where it is shown; if delivery is unknown, say so. Call an item the same only when brand and name or model code match, else similar.";
 /// When the user's own words name one of the AI sites for a picture they pointed to.
 const NAMED_SITE: &str = "When the user's own words tell you to ask ChatGPT, Claude or Google AI Mode about it, ask that site itself, once: send their question as they wrote it with the description added as what the picture shows, and nothing else. Then answer with what it said, and say which facts you checked elsewhere. \"Google\" alone means Google AI Mode when that is on, else an ordinary Google search.";
 
@@ -142,60 +142,6 @@ fn generic_answer(text: &str) -> bool {
 /// Whole-answer TSV fences survive task history and identify the literal payload to the Mac client.
 fn cell_answer(text: &str) -> Option<&str> {
     text.strip_prefix("```tsv\n")?.strip_suffix("\n```")
-}
-
-/// The answer with the quotes that it names as `[^1]`, `[^1, 3]` or `[^1–3]`, each with its page. A number without a quote goes.
-/// Code and all other brackets are of the text. The Mac app reads this form (AnswerSources.swift).
-fn proven(answer: &str, quotes: &[Quote]) -> String {
-    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        let code = r"(?s:```.*?```)|``[^\n]*?``|`[^`\n]*`";
-        let named = r" ?\[\^(\d+(?:[-–]\d+)?(?:, ?\^?\d+(?:[-–]\d+)?)*)\]";
-        Regex::new(&format!("{code}|{named}")).expect("a valid pattern")
-    });
-    if cell_answer(answer).is_some() {
-        return answer.into();
-    }
-    let mut used: Vec<&Quote> = vec![];
-    let mut out = NAMED
-        .replace_all(answer, |c: &Captures<str>| {
-            let range = |part: &str| {
-                let part = part.trim().trim_start_matches('^');
-                let (from, to) = part.split_once(['-', '–']).unwrap_or((part, part));
-                let (from, to) = (from.trim().parse::<usize>().ok()?, to.trim().parse::<usize>().ok()?);
-                (1 <= from && from <= to).then_some(from..=to.min(quotes.len()))
-            };
-            let Some(all) = c.get(1).and_then(|m| m.as_str().split(',').map(range).collect::<Option<Vec<_>>>()) else {
-                return c[0].to_string(); // code, or something like [^0-9]
-            };
-            let mut shown = String::new();
-            for q in all.into_iter().flatten().map(|n| &quotes[n - 1]).filter(|q| !q.text.is_empty()) {
-                let at = used.iter().position(|u| *u == q).unwrap_or(used.len());
-                if at == used.len() {
-                    used.push(q);
-                }
-                shown += &format!(" [^{}]", at + 1);
-            }
-            shown
-        })
-        .into_owned();
-    if !used.is_empty() {
-        out += "\n\n**Exact quotes**";
-    }
-    for (i, q) in used.iter().enumerate() {
-        // The text is of a page: its signs must not turn into a link or bold.
-        let text: String =
-            q.text.chars().flat_map(|c| "\\*_`[]<>~".contains(c).then_some('\\').into_iter().chain([c])).collect();
-        let host = |u: &String| u.split('/').nth(2).unwrap_or("").trim_start_matches("www.").to_string();
-        // The link leads to the words themselves: the browser goes there and marks them.
-        let words: String = q.text.bytes().fold(String::new(), |s, b| match b {
-            b if b.is_ascii_alphanumeric() => s + &char::from(b).to_string(),
-            b => s + &format!("%{b:02X}"),
-        });
-        let mark = |u: &String| if u.contains('#') { "" } else { "#" };
-        let from = q.url.as_ref().map_or(String::new(), |u| format!(" ([{}]({u}{}:~:text={words}))", host(u), mark(u)));
-        out += &format!("\n{}. “{text}”{from}", i + 1);
-    }
-    out
 }
 
 /// What the model saw in the picture that the user asked about. It stays apart from the user's own words.
@@ -1985,12 +1931,12 @@ impl Harness {
             out.push(format!("{more}: {}", m.notes[old..].join(" | ")));
         }
         if !m.quotes.is_empty() {
-            let all = m.quotes.iter().enumerate().map(|(i, q)| {
+            let all = m.quotes.iter().map(|q| {
                 let text =
                     if q.text.is_empty() { "not word for word on the page".into() } else { quote(&cut(&q.text, 80)) };
-                format!("[{}] {text}", i + 1)
+                q.url.as_ref().map_or(text.clone(), |u| format!("{text} ({u})"))
             });
-            out.push(format!("Quotes kept: {}", all.collect::<Vec<_>>().join(" ")));
+            out.push(format!("Quotes kept: {}", all.collect::<Vec<_>>().join("; ")));
         }
         if let Some(reference) = &m.referent
             && let Some(n) = list.and_then(|list| list.pointed)
@@ -2594,7 +2540,7 @@ impl Harness {
         let m = self.m.borrow();
         if !m.has_receipt() {
             return match result {
-                Ok(text) => (true, proven(&self.shown(text), &m.quotes), None),
+                Ok(text) => (true, self.shown(text), None),
                 Err(mut text) => {
                     if (text == STUCK || text.starts_with("Stopped after")) && !m.notes.is_empty() {
                         let notes = m.notes[m.notes.len().saturating_sub(8)..].join("\n");
@@ -4575,7 +4521,6 @@ mod tests {
         assert_eq!(h.r.borrow().refused_insert.as_deref(), Some(data));
         let say = parse(r#"say "The app did not expose its grid.""#);
         let _ = h.step(&say, &frame, None).await;
-        let quotes = [Quote { text: "a sourced claim".into(), url: None }];
         let escaped = "C:\\temp\r\n\"quoted\"\t[1]  ";
         let escaped_line = format!("done cells {}", serde_json::to_string(escaped).unwrap());
         for (line, wanted) in [
@@ -4586,7 +4531,7 @@ mod tests {
             let done = parse(line);
             assert!(h.step(&done, &frame, None).await == Did::Ok);
             let answer = h.r.borrow().t.cell_result().unwrap();
-            assert_eq!(cell_answer(&proven(&answer, &quotes)).unwrap().as_bytes(), wanted.as_bytes());
+            assert_eq!(cell_answer(&answer).unwrap().as_bytes(), wanted.as_bytes());
             assert!(!h.m.borrow().said.is_empty());
         }
         h.rest();
@@ -4631,34 +4576,6 @@ mod tests {
             } else if !says.contains("keeps") && !says.contains("changed") {
                 assert!(h.r.borrow().fresh.ends_with("a\tb\nc\td"));
             }
-        }
-    }
-
-    #[test]
-    fn an_answer_shows_only_the_quotes_it_names() {
-        let q = |t: &str, u: Option<&str>| Quote { text: t.into(), url: u.map(Into::into) };
-        let quotes = [q("", None), q("thin *walls*", Some("https://www.a.com/x")), q("Booked", None)];
-        assert_eq!(
-            proven("Loft [^3, 2]. Best [^1] [2026] [so far] [^2]", &quotes),
-            "Loft [^1] [^2]. Best [2026] [so far] [^2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x#:~:text=thin%20%2Awalls%2A))"
-        );
-        let body = |said: &str| proven(said, &quotes).split("\n\n**Exact").next().unwrap().to_string();
-        assert_eq!(body("Loft [^2–3], [^1-3], [^1, 2-3]"), "Loft [^1] [^2], [^1] [^2], [^1] [^2]");
-        assert_eq!(body("x in [1, 3], not [2], so [^2, ^3]"), "x in [1, 3], not [2], so [^1] [^2]");
-        // A number without a quote goes, also when there is none at all.
-        assert_eq!(body("Loft [^9], cheap [^3, 12] and big [^2–40]."), "Loft, cheap [^1] and big [^2] [^1].");
-        assert_eq!(proven("Loft [^1]. Use items[1].", &[]), "Loft. Use items[1].");
-        for text in [
-            "Use items[1]",
-            "The JSON array is [1].",
-            "Row [2] is empty",
-            "`a[^2]` and [the](x) [2](y)",
-            "[3-2]",
-            "[^0-9]",
-            "[^3-2]",
-            "```tsv\n[^2–3]\n```",
-        ] {
-            assert_eq!(body(text), text);
         }
     }
 

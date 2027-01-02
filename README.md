@@ -18,7 +18,7 @@ Hansom operates the Mac apps you allow. Ask in its task bar using your chosen mo
 
 > Book a table for 4 on Friday, and put it in my calendar
 
-A simple question takes about 5 seconds. Research takes half a minute to four minutes; say "quick look" or "dig deep" to change that. When it compares things, the answer quotes the words it went by, each checked against the page, usually with a link. Hansom uses your mouse and keyboard; move the mouse and it pauses. To go on working while it does, turn on **Work in the background** in **Settings → Experimental**. It is experimental: a few websites do not work this way yet.
+A simple question takes about 5 seconds. Research takes half a minute to four minutes; say "quick look" or "dig deep" to change that. When it compares things, the answer links the pages it went by. Hansom uses your mouse and keyboard; move the mouse and it pauses. To go on working while it does, turn on **Work in the background** in **Settings → Experimental**. It is experimental: a few websites do not work this way yet.
 
 ## Install
 
