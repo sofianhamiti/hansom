@@ -20,7 +20,7 @@
 
 **Known issue in 0.1.34.** In headless tests, the released helper saved an unchanged schedule more than once in 3 of 10 runs and a room booking more than once in 2 of 3. The final data looked correct in every run. These buttons were labeled Save and did not ask for confirmation. We observed these repeats in an automated browser host.
 
-**Retested for 0.1.35.** Hansom now checks the page after a Save, and asks before most repeats of the same Save with nothing changed. In 50 headless runs of the schedule and the room booking, with four AI models, no Save was repeated without that question. It asked once, and the test said yes. In 20 more runs on a page that looks the same whether it saved or not, Hansom said so when it could not tell.
+**Retested for 0.1.35.** Hansom now checks the page after a Save, and asks before most repeats of the same Save with nothing changed. We tested this instruction on GPT-6.1 Sol with made-up pages. Two orders were both saved in 10 of 10 runs, and three sheets in 6 of 10 (0.1.34: 10 and 4). On a page that looks the same whether it saved or not, Hansom said in 8 of 8 runs that he could not tell. It is not perfect: on slow pages he still saved twice without asking at least 5 times, and we stopped that test early. Watch him where a second copy would hurt.
 
 The check covers buttons that begin with Save, Update or Create, and the same words in a few other languages. It does not cover Return in a form field. Send, pay, book and delete buttons ask every time.
 
