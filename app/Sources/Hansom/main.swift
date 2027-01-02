@@ -145,7 +145,8 @@ final class App: NSObject, NSApplicationDelegate {
     private let guide = Guide()
 
     @objc func ask() {
-        if !setUpFirst() { bar.change() }
+        guard !setUpFirst() else { return }
+        if let question = worker.pendingQuestion { bar.review(question) } else { bar.change() }
     }
 
     /// Before the first start is over, its window comes instead of the bar. It is over once the user has come to "ready".
@@ -176,7 +177,6 @@ final class App: NSObject, NSApplicationDelegate {
             shortcutMonitors.forEach(NSEvent.removeMonitor)
             shortcutRefs.forEach { UnregisterEventHotKey($0) }
             (shortcutMonitors, shortcutRefs) = ([], [])
-            bar.model.reviewShortcut = nil
             (openDown, openQuestion) = (false, nil)
             item.button?.toolTip = "Hansom" + (open.map { ": \($0.text)" } ?? "")
             guard !recording else { return }
@@ -185,16 +185,12 @@ final class App: NSObject, NSApplicationDelegate {
                 if keys.isSingle {
                     shortcuts[id] = keys
                     if state.1 { watch(keys) }  // before that macOS would ask
-                    if id == 1, state.1 { bar.model.reviewShortcut = keys }
                     continue
                 }
                 var ref: EventHotKeyRef?
                 let error = RegisterEventHotKey(UInt32(keys.key), UInt32(keys.modifiers), EventHotKeyID(signature: 0x544E_444D, id: UInt32(id)), GetApplicationEventTarget(), 0, &ref)
                 if let ref { shortcutRefs.append(ref) }
-                if error == noErr {
-                    shortcuts[id] = keys
-                    if id == 1 { bar.model.reviewShortcut = keys }
-                } else {
+                if error == noErr { shortcuts[id] = keys } else {
                     // Do not show one that does nothing: back to the one before.
                     let before = shortcuts[id] == keys ? nil : shortcuts[id], name = id == 1 ? SettingsView.opens : SettingsView.talks
                     DispatchQueue.main.async {

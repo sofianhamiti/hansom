@@ -1,5 +1,4 @@
 import SwiftUI
-import Carbon.HIToolbox
 import Testing
 @testable import Hansom
 
@@ -50,7 +49,6 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         let used: [String: Any] = ["text": "Compare three flats in Lisbon", "tokens": [250_000, 24_000, 115_000, 0], "log": "x", "steps": 31, "errors": 1, "repeats": 1, "sites": (1...7).map { "site\($0).example" }]
         let worker = Worker(setup: Setup(), harness: Harness(logs: none)), voice = Voice(), bar = HiddenBar(worker: worker, voice: voice, settings: { _ in })
         (voice.model, worker.known) = (.ready, true)
-        bar.model.reviewShortcut = Shortcut(key: kVK_Space, modifiers: optionKey)
         (worker.doing, worker.started) = ("Pressing Filters", Date() - 12)
         let phases: [(String, Worker.Phase)] = [
             ("1-empty", .idle), ("2-working", .working), ("3-paused", .paused(goesOn: nil)), ("4-going-on", .paused(goesOn: 2)), ("4b-opened", .paused(goesOn: nil)), ("4c-typed", .paused(goesOn: nil)),

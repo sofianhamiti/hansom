@@ -22,6 +22,18 @@ import Testing
         return app
     }
 
+    @Test func openingHansomFocusesTheWaitingQuestionWithoutAnsweringIt() throws {
+        let (bar, worker) = panel()
+        let app = App(settings: worker.setup.settings)
+        (app.worker, app.bar) = (worker, bar)
+        worker.phase = .asking("Continue to the next page?")
+        let question = try #require(worker.pendingQuestion)
+        #expect(!bar.isKeyWindow)
+        app.ask()
+        #expect(bar.isKeyWindow && bar.focusedQuestion == question)
+        #expect(worker.pendingQuestion == question)
+    }
+
     /// In-process fixtures only. Nothing is posted to the desktop event stream.
     private func deliver(_ code: UInt16, _ type: NSEvent.EventType, to bar: Bar, input: UserInput,
                          window: Int? = nil, tag: Int64 = 0, repeat repeating: Bool = false) {
@@ -40,23 +52,46 @@ import Testing
         let (bar, worker) = panel()
         worker.phase = .paused(goesOn: nil)
         let began = try #require(worker.pauseBeganAt)
-        func down(_ code: UInt16, time: Double = ProcessInfo.processInfo.systemUptime,
-                  window: Int? = nil, repeating: Bool = false) {
-            bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        func key(_ code: UInt16, _ type: NSEvent.EventType = .keyDown, time: Double = ProcessInfo.processInfo.systemUptime,
+                 window: Int? = nil, repeating: Bool = false) {
+            bar.sendEvent(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: type == .flagsChanged ? .shift : [],
                 timestamp: time, windowNumber: window ?? bar.windowNumber, context: nil,
                 characters: code == 53 ? "\u{1B}" : "\r", charactersIgnoringModifiers: "",
                 isARepeat: repeating, keyCode: code)!)
         }
-        down(36)
+        key(36)
         bar.makeKey()
-        down(36, window: 0)
-        down(36, time: began - 1)
-        down(36, repeating: true)
-        down(53, repeating: true)
-        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil))
-        down(36)
+        key(36, .keyUp)
+        key(36, window: 0)
+        key(36, .keyUp)
+        key(36, time: began - 1)
+        key(36, repeating: true)
+        key(36, .keyUp)
+        key(53, repeating: true)
+        key(53, .keyUp)
+        key(36)
+        bar.clickElsewhere()
+        bar.makeKey()
+        key(36, .keyUp)
+        key(36)
+        worker.phase = .working
+        worker.phase = .paused(goesOn: nil)
+        key(36, .keyUp)
+        key(36)
+        key(56, .flagsChanged)
+        key(36, .keyUp)
+        key(36)
+        key(53, .keyUp)
+        key(36, .keyUp)
+        key(36)
+        key(36, repeating: true)
+        #expect(bar.continues == 0 && bar.isKeyWindow && worker.phase == .paused(goesOn: nil))
+        key(36, .keyUp)
         #expect(bar.continues == 1)
-        down(53)
+        key(53)
+        key(53, repeating: true)
+        #expect(worker.phase == .paused(goesOn: nil))
+        key(53, .keyUp)
         #expect(worker.phase == .stopped)
     }
 
@@ -87,7 +122,10 @@ import Testing
         bar.open()
         for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
         let editor = try #require(bar.firstResponder as? Field.Words)
-        let press = { (key: UInt16) in self.deliver(key, .keyDown, to: bar, input: worker.input) }
+        let press = { (key: UInt16) in
+            self.deliver(key, .keyDown, to: bar, input: worker.input)
+            self.deliver(key, .keyUp, to: bar, input: worker.input)
+        }
         press(36)
         #expect(bar.continues == 1 && worker.phase == .paused(goesOn: nil))
         for key: UInt16 in [36, 53] {
@@ -114,6 +152,21 @@ import Testing
         for _ in 0..<40 where (bar.firstResponder as? Field.Words)?.string != "" { try await Task.sleep(for: .milliseconds(10)) }
         press(53)
         #expect(worker.phase == .stopped)
+    }
+
+    @Test func aRequiredCorrectionKeepsEmptyEditorKeysFromActing() async throws {
+        let (bar, worker) = panel()
+        worker.phase = .paused(goesOn: nil)
+        worker.pauseForPointClarification()
+        bar.open()
+        for _ in 0..<40 where !(bar.firstResponder is Field.Words) { try await Task.sleep(for: .milliseconds(10)) }
+        let editor = try #require(bar.firstResponder as? Field.Words)
+        #expect(worker.correctionProblem != nil && editor.string.isEmpty)
+        for key: UInt16 in [36, 53] {
+            deliver(key, .keyDown, to: bar, input: worker.input)
+            deliver(key, .keyUp, to: bar, input: worker.input)
+        }
+        #expect(bar.continues == 0 && worker.phase == .paused(goesOn: nil) && bar.model.opened)
     }
 
     @Test func openArmsOnlyTheQuestionItSelected() throws {

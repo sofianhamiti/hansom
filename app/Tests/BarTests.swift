@@ -16,7 +16,11 @@ final class HiddenBar: Bar {
         alphaValue = 0
         super.orderFrontRegardless()
     }
-    override func makeKey() { key = shown && canBecomeKey }
+    override func makeKey() {
+        guard !key, shown, canBecomeKey else { return }
+        key = true
+        windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    }
     private(set) var continues = 0
     override func continueTask() { continues += 1; super.continueTask() }
     var delaysEditor = false

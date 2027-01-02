@@ -15,7 +15,6 @@ class Bar: NSPanel, NSWindowDelegate {
         /// The visible question that owns the panel's keyboard.
         @Published var reviewedQuestion: Int?
         @Published var hasKeyboard = false
-        @Published var reviewShortcut: Shortcut?
         /// The talk key is down.
         @Published var held = false
         /// What is being said is for the task under way, and changes it by itself.
@@ -160,6 +159,7 @@ class Bar: NSPanel, NSWindowDelegate {
         open()
     }
 
+    private var pausedPress: (key: UInt16, source: Int64, time: Double)?
     private var reviewedAt = 0.0
     private var answerPress: (key: UInt16, source: Int64, time: Double)?
     private var mousePress: (request: Int?, time: Double)?
@@ -188,19 +188,27 @@ class Bar: NSPanel, NSWindowDelegate {
     }
 
     private func pausedKey(_ e: NSEvent) -> Bool {
-        guard worker.pauseBeganAt != nil, Self.isPlainDecisionKey(e.keyCode, e.modifierFlags) else { return false }
+        guard let began = worker.pauseBeganAt, Self.isPlainDecisionKey(e.keyCode, e.modifierFlags) else {
+            pausedPress = nil
+            return false
+        }
+        let released = e.type == .keyUp, press = pausedPress
+        if released || !e.isARepeat { pausedPress = nil }
         guard e.windowNumber == windowNumber, isKeyWindow else { return true }
         guard ownsPausedKeyboard, model.redirect == nil, !model.unheard else { return false }
-        guard !e.isARepeat, let began = worker.pauseBeganAt, e.timestamp > began else { return true }
-        if let editor, editor.hasMarkedText() {
+        guard e.timestamp > began, released || !e.isARepeat else { return true }
+        if !released, let editor, editor.hasMarkedText() {
             if e.keyCode == 53 { editor.inputContext?.discardMarkedText() }
             else { editor.keyDown(with: e) }
         } else if model.opened && (!model.text.isEmpty || editor?.string.isEmpty == false) {
             return false // The field sends its correction. Escape folds it and keeps the draft.
-        } else if e.keyCode == 53 {
-            worker.stop()
-        } else {
-            continueTask()
+        } else if pauseKeyHints, let source = e.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) {
+            if !released {
+                pausedPress = (e.keyCode, source, e.timestamp)
+            } else if let press, press.key == e.keyCode, press.source == source, press.time > began, e.timestamp >= press.time {
+                // Keep keyboard focus throughout the press so repeats cannot land in the other app.
+                if e.keyCode == 53 { worker.stop() } else { continueTask() }
+            }
         }
         return true
     }
@@ -880,6 +888,7 @@ class Bar: NSPanel, NSWindowDelegate {
     func hideWindow(_ sender: Any?) { super.orderOut(sender) }
 
     private func changed() {
+        if worker.pauseBeganAt == nil { pausedPress = nil }
         if let request = model.reviewedQuestion, request != worker.pendingQuestion || !canReview {
             if !voice.listening, !worker.pointing.active { leaveReview(request) }
             else { model.reviewedQuestion = nil }
@@ -1079,6 +1088,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// An empty bar goes away when the user goes elsewhere, or is a pill again; what they typed or said is kept.
     func windowDidResignKey(_ n: Notification) {
+        pausedPress = nil
         model.hasKeyboard = false
         if model.reviewedQuestion != nil { model.reviewedQuestion = nil }
         guard !picker.givingBack else { return }
@@ -1098,7 +1108,7 @@ class Bar: NSPanel, NSWindowDelegate {
     override func sendEvent(_ e: NSEvent) {
         // What Hansom posts itself never answers its own question.
         if [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp].contains(e.type), e.cgEvent?.getIntegerValueField(.eventSourceUserData) == Hands.tag { return }
-        if [.flagsChanged, .leftMouseDown, .rightMouseDown].contains(e.type) { answerPress = nil }
+        if [.flagsChanged, .leftMouseDown, .rightMouseDown].contains(e.type) { (answerPress, pausedPress) = (nil, nil) }
         if [.keyDown, .keyUp].contains(e.type), model.reviewedQuestion != nil {
             guard e.windowNumber == windowNumber, let cg = e.cgEvent else { return }
             let released = e.type == .keyUp
@@ -1107,7 +1117,7 @@ class Bar: NSPanel, NSWindowDelegate {
             if reviewKey(e.keyCode, flags: e.modifierFlags, repeat: !released && e.isARepeat,
                          time: e.timestamp, physical: physical, source: source, released: released, edit: e) { return }
         }
-        if e.type == .keyDown, pausedKey(e) { return }
+        if [.keyDown, .keyUp].contains(e.type), pausedKey(e) { return }
         // Whatever the user does now, they decide: Return and Send still send.
         if [.keyDown, .leftMouseDown, .rightMouseDown].contains(e.type) { calm() }
         // The second click on Stop is not for the New Task that has come there.
@@ -1498,19 +1508,13 @@ struct BarView: View {
             }
         case .asking(let words):
             if let request = worker.pendingQuestion {
-                let reviewing = model.reviewedQuestion == request
+                let hasKeyboard = model.reviewedQuestion == request
                 let no = worker.host == nil ? "No" : "End Session"
                 let yes = worker.host == nil ? "Yes" : "Allow Access"
                 asks(words) {
-                    VStack(alignment: .trailing, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Button(reviewing ? no + "  Esc" : no) { bar.answerButton(false, for: request) }.buttonStyle(Filled(quiet: true))
-                            Button(reviewing ? yes + "  ↩" : yes) { bar.answerButton(true, for: request) }.buttonStyle(Filled(quiet: true))
-                        }
-                        if !reviewing, let keys = model.reviewShortcut {
-                            Text("Review \(keys.text)").font(.caption).foregroundStyle(.secondary)
-                                .accessibilityLabel("Review question with \(keys.text)")
-                        }
+                    HStack(spacing: 8) {
+                        Button(hasKeyboard ? no + "  Esc" : no) { bar.answerButton(false, for: request) }.buttonStyle(Filled(quiet: true))
+                        Button(hasKeyboard ? yes + "  ↩" : yes) { bar.answerButton(true, for: request) }.buttonStyle(Filled(quiet: !hasKeyboard))
                     }
                 }
             }
