@@ -14,7 +14,19 @@ final class Worker: ObservableObject {
     /// What solves a problem: a page of the settings, or a permission of macOS.
     enum Fix: Equatable { case page(SettingsView.Page), allow(String) }
 
-    @Published var phase = Phase.idle
+    @Published var phase = Phase.idle {
+        didSet {
+            if case .asking = phase { questionNumber += 1 }
+            if case .paused = phase {
+                if pauseBeganAt == nil { pauseBeganAt = ProcessInfo.processInfo.systemUptime }
+            } else { pauseBeganAt = nil }
+        }
+    }
+    private(set) var pauseBeganAt: Double?
+    private(set) var stopEscapeAt: CGEventTimestamp?
+    // Even identical wording, or a reused harness id, needs a new review.
+    private var questionNumber = 0
+    var pendingQuestion: Int? { if case .asking = phase { questionNumber } else { nil } }
     let pointing = Pointing()
     private var correctedItem: PointedItem?
     @Published private(set) var correctionProblem: String?
@@ -50,10 +62,10 @@ final class Worker: ObservableObject {
     var overStop: () -> Bool = { false }
     /// A task is over.
     var ended: () -> Void = {}
-    private(set) var endedAt = 0.0
 
     let harness: Harness, setup: Setup
-    private let hands = Hands(), input = UserInput()
+    private let hands = Hands()
+    let input = UserInput()
     /// An app that this task needed and that the user has turned off.
     @Published private(set) var wants: URL?
     private var timer: Timer?
@@ -61,7 +73,7 @@ final class Worker: ObservableObject {
     private var awake: NSObjectProtocol?
 
     /// The app it works in. The harness never gets to see another one.
-    private(set) var app: NSRunningApplication?
+    var app: NSRunningApplication?
     private var eyes: Eyes?, lookingSince: Double?
     /// The last pictures without their pixels, by number, and the number the first one of this app has.
     private var seen: [Int: Picture] = [:], seq = 0, firstSeq = 0
@@ -115,13 +127,14 @@ final class Worker: ObservableObject {
     private var stops = 0
     private var ignoreMovesUntil = 0.0, stillSince = 0.0, pausedAt = Date()
     /// Paused by the user's own hand; because they went to the app it works in: then it goes on once they have left it.
-    private var touched = false, visited = false, leftSince = 0.0
     /// The last step that can bring an app forward, and whether an `open` is under way.
     private var steppedAt = 0.0, opening = false, stepsAtStart = 0
     /// They use the app it was asked from: a step in it would mix with that.
     private var goesOnThere = false, movedAt = 0.0
     /// The question, and what was selected when it was asked: a yes is for that only.
     private var question = 0, askedAt = 0.0, asked: [String]?
+    /// The app the question was about: a yes is for no other.
+    var askedIn: pid_t?
 
     init(setup: Setup, harness: Harness = Harness()) {
         (self.setup, self.harness) = (setup, harness)
@@ -179,10 +192,8 @@ final class Worker: ObservableObject {
                 throw Refused("Allow Input Monitoring in Hansom’s Mac permissions so you can take over.")
             }
             let session = HostSession(owner: client, surface: binding, permitted: { Agents.hostAllowed() })
-            (host, agent, app, started, askedAt, wants) = (session, client, binding.app, Date(), now(), nil)
-            let question = "Does code \(session.code) match your assistant? Let it read this document and edit at its selection for up to 10 minutes?\n\(binding.localName)"
-            (doing, phase) = ("Waiting for your approval", .asking(question))
-            say(question)
+            (agent, app, started, wants) = (client, binding.app, Date(), nil)
+            askForDocumentAccess(session)
             timer = .scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
             return "Session \(session.id.uuidString). Show the user code \(session.code) to match in Hansom. Call host_observe with the session ID."
         }
@@ -259,6 +270,7 @@ final class Worker: ObservableObject {
 
     /// A new task, a change to the one under way, or more after an answer.
     func ask(_ text: String, in front: NSRunningApplication, for agent: UUID? = nil, point: PointedItem? = nil, useGuides: Bool = false, visual: VisualResearch? = nil) {
+        guard targetAvailable() else { return }
         let sameLocalTask = busy && known && self.agent == nil && host == nil && talksTo == connection
         let guides = useGuides && canChooseGuides && agent == nil && point == nil && !setup.settings.guides.selected.isEmpty
             ? setup.settings.guides.take(for: setup.settings.guideConnection) : []
@@ -270,7 +282,7 @@ final class Worker: ObservableObject {
         self.agent = agent
         if talksTo != connection || startsFreshFromHistory { (known, before) = (false, []) }
         restoredDestination = nil
-        let more = busy && known, current = busy && app?.isTerminated == false ? app : nil
+        let more = busy && known, current = busy ? app : nil
         if case .paused = phase {} else if busy { halt() }
         if more { if phase != .working { resumed() } } else {  // nothing of another conversation counts for this one
             note(.stopped)
@@ -284,10 +296,18 @@ final class Worker: ObservableObject {
         begin(request, in: current ?? front)
     }
 
+    /// Continuing and correcting both belong to the task's existing app.
+    func targetAvailable() -> Bool {
+        guard busy, app?.isTerminated == true else { return true }
+        if case .paused = phase {} else { halt() }
+        end(.problem("The app Hansom was working in was closed. Open it, then ask again."))
+        return false
+    }
+
     func goOn() {
         guard !pointing.active, correctionProblem == nil else { return }
         guard case .paused = phase, let app else { return }
-        guard !app.isTerminated else { return end(.problem("The app Hansom was working in was closed. Open it, then ask again.")) }
+        guard targetAvailable() else { return }
         // What was said before stays with the provider and account it was said to.
         guard talksTo == connection else { return end(.problem("The AI model was changed during the task. Ask again.")) }
         resumed()
@@ -322,7 +342,7 @@ final class Worker: ObservableObject {
         }
         harness.send(message.merging(["today": Date().formatted(date: .complete, time: .omitted), "off": off ? name : "", "browsers": Self.browsers, "apps": Access().names, "log": Harness.keep() != 0]) { a, _ in a })
         (known, connection, asked, ignoreMovesUntil) = (true, talksTo, nil, agent == nil ? now() + 1 : 0)  // the hand that pressed Return or Continue still moves
-        (phase, doing, self.app, visited, stepsAtStart, goesOnThere) = (.working, "Starting", app, false, steps, false)
+        (phase, doing, self.app, stepsAtStart, goesOnThere, stopEscapeAt) = (.working, "Starting", app, steps, false, nil)
         stayAwake()
         timer = timer ?? .scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
         let ticket = hands.ticket
@@ -405,23 +425,25 @@ final class Worker: ObservableObject {
             return
         }
         Behind.userIs(in: app)
-        if came { visit() } else if app != working, case .paused = phase {
-            // What paused it was their way out, and not a wish to stop it.
-            visited = visited || touched && Date() < pausedAt + 5
-            leftSince = now()
-        }
+        if came { visit() }
     }
 
-    /// The user is in the app it works in: it waits until they leave. A question
-    /// is dropped, as they may change what it is about.
+    /// Visiting the task's app pauses it for the user. They may change what a question refers to.
     private func visit() {
         if case .asking = phase { resumed(); phase = .working }
         guard phase == .working else { return }
         pause(moved: false)
-        (visited, leftSince) = (true, now())
     }
 
     private func user(_ act: UserInput.Act, event: CGEvent) {
+        if act == .escapedTwice {
+            if busy { stopEscapeAt = event.timestamp }
+            return stop()
+        }
+        if act == .clicked, event.getIntegerValueField(.mouseEventClickState) > 1, overBar() {
+            let target = event.getIntegerValueField(.eventTargetUnixProcessID)
+            if target == 0 || target == Int64(getpid()) { return }
+        }
         if host != nil {
             if UserInput.endsHost(act, event: event, editor: app?.processIdentifier, overBar: overBar(), overStop: phase == .working && overStop(),
                                   hasKeyWindow: NSApp.keyWindow != nil, frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier) { stop() }
@@ -429,51 +451,55 @@ final class Worker: ObservableObject {
         }
         if let app, Behind.isBehind(app.processIdentifier) {  // they work in another app
             switch (phase, act) {
-            case (_, .escapedTwice): stop()
             case (.working, .clicked) where overStop(): stop()
+            case (.working, .clicked) where overBar(): break
+            case (.paused, .clicked) where !overBar() && input.clicked == app.processIdentifier,
+                 (.paused, .typed) where event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(app.processIdentifier):
+                pause(moved: false)
             case (.working, .clicked) where input.clicked == app.processIdentifier, (.asking, .clicked) where input.clicked == app.processIdentifier: visit()  // with Command held it stays behind
             default: break
             }
             return
         }
-        if phase == .working, opening, act != .escapedTwice, Opener.macOSAsks { return }  // they answer macOS, and it goes on
+        if phase == .working, opening, Opener.macOSAsks { return }  // they answer macOS, and it goes on
         // They asked from the app they work in and go on there: nothing was done in it yet, or another one is being opened.
         let away = opening && self.app?.bundleURL.map(Opener.isBrowser) != true  // a new tab would get what they type
-        if Behind.on, phase == .working, away || steps == stepsAtStart, act != .escapedTwice, !(act == .clicked && overStop()) {
+        if Behind.on, phase == .working, away || steps == stepsAtStart, !(act == .clicked && overStop()) {
             if act != .moved { goesOnThere = true } else if now() > ignoreMovesUntil { movedAt = now() }
             return
         }
-        let took = phase == .working || touched
-        defer { touched = took }
         switch (phase, act) {
-        case (_, .escapedTwice): stop()
         case (.working, .moved): if now() > ignoreMovesUntil { pause(moved: true) }
         case (.working, .clicked) where overStop(): stop()
-        case (.working, .clicked) where now() < ignoreMovesUntil - 0.5 && overBar(): break  // the second half of a double-click on Continue
-        case (.asking, .escaped) where app?.isActive == true: answer(false)  // in another app that Esc is for that one
+        case (.working, .escaped):
+            stopEscapeAt = event.timestamp
+            stop()
+        case (.asking, .clicked) where !overBar() && isForAnotherApp(event): break  // the question waits
         case (.asking, .clicked) where !overBar(), (.asking, .typed) where app?.isActive == true && !NSApp.windows.contains(where: \.isKeyWindow):  // what the question is about may be another thing now
-            resumed()
-            phase = .working
-            pause(moved: false)
-        // They move the pill out of the way: it goes on by itself.
-        case (.working, .clicked) where overBar(): pause(moved: true)
+            visit()
+        // The panel handles its own buttons and waits to distinguish a click from a drag.
+        case (.working, .clicked) where overBar(): break
         case (.paused, .clicked) where overBar(): stillSince = now()
-        // Before its first step there is nothing to take over: it waits until they are done, and then begins.
-        case (.working, .acted), (.working, .typed), (.working, .clicked): pause(moved: steps == stepsAtStart)
-        case (.working, .escaped): pause(moved: false)
+        case (.working, .acted): pause(moved: steps == stepsAtStart)
+        case (.working, .typed), (.working, .clicked), (.paused, .typed), (.paused, .clicked): pause(moved: false)
         case (.paused, .moved): stillSince = now()
-        case (.paused, .acted), (.paused, .typed), (.paused, .clicked):
+        case (.paused, .acted):
             stillSince = now()
-            phase = .paused(goesOn: steps == stepsAtStart ? 3 : nil)  // else they are doing something themselves
+            if case .paused(_?) = phase, steps != stepsAtStart || composing() { phase = .paused(goesOn: nil) }
         case (.paused, .escaped): phase = .paused(goesOn: nil)
         default: break
         }
     }
 
+    private func isForAnotherApp(_ click: CGEvent) -> Bool {
+        let named = pid_t(exactly: click.getIntegerValueField(.eventTargetUnixProcessID)) ?? 0
+        guard let app, let target = named > 0 ? named : Behind.app(at: click.location) else { return false }
+        return target != app.processIdentifier
+    }
+
     /// `moved`: only the mouse, so it goes on by itself once that is left alone.
     func pause(moved: Bool) {
         if host != nil { return stop() }
-        (visited, touched) = (false, false)
         if case .paused = phase, !moved { phase = .paused(goesOn: nil) }  // the user has something to say
         guard phase == .working else { return }
         halt()
@@ -519,7 +545,14 @@ final class Worker: ObservableObject {
             showLast()
             return true
         }
-        let usage = Usage(harness.logs), turns = old.turns(usage)
+        let usage = Usage(harness.logs)
+        if let latest = old.tasks.last, latest.end == .problem {
+            guard let why = usage.answer(latest) else { return false }
+            (known, before, restoredDestination, agent, wants, session, last, task) = (false, [], nil, nil, nil, old.id, nil, latest)
+            phase = .problem(why)
+            return true
+        }
+        let turns = old.turns(usage)
         guard let (took, answer) = turns.last else { return false }
         (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1), took)  // the harness has another one
         let current = Usage.Task(at: Date(), settings: setup.settings)
@@ -619,7 +652,7 @@ final class Worker: ObservableObject {
             if case .answer = p { (last, task) = ((said, talk), done) }
             say(said.isEmpty ? "Stopped" : Answer.styled(said).string)
         }
-        (timer, endedAt, phase) = (nil, now(), p)
+        (timer, phase) = (nil, p)
         ended()
         if case .problem(let why, _) = p, let selection, selection.steps == steps { selection.restore(why) }
         selection = nil
@@ -646,8 +679,7 @@ final class Worker: ObservableObject {
                 setup.refresh()
                 end(.problem("Hansom could not see the app. Check that it is allowed Screen Recording and Accessibility in System Settings.", fix: missing ?? .allow("ScreenCapture")))
             }
-        case .paused where visited && app.map({ Behind.isBehind($0.processIdentifier) }) == true && NSWorkspace.shared.frontmostApplication != .current:
-            if now() > leftSince + 1 { goOn() }
+        case .paused where composing(): break
         case .paused(let shown?):
             if overBar() { stillSince = now() }
             let left = Int((stillSince + 3 - now()).rounded(.up))
@@ -727,6 +759,7 @@ final class Worker: ObservableObject {
                 guard let self, ticket == self.hands.ticket, self.phase == .working else { return }
                 let about = !deletes ? "" : names.isEmpty ? "\nHansom can’t tell what is selected." : "\n" + names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "")
                 (self.question, self.asked, self.askedAt, self.pausedAt) = (id, deletes ? names : nil, now(), Date())
+                self.askedIn = app.processIdentifier
                 self.maySleep()  // it can take the user hours
                 (self.doing, self.phase) = ("Waiting for your Yes or No", .asking(words + about))
                 self.say(words + about)
@@ -745,12 +778,18 @@ final class Worker: ObservableObject {
         awake = nil
     }
 
-    func answer(_ yes: Bool) {
-        // A click that was on its way before the question came up is no yes.
-        guard case .asking = phase, !yes || now() > askedAt + 0.5 else { return }
+    func askForDocumentAccess(_ session: HostSession) {
+        (host, askedAt) = (session, now())
+        let question = "Does code \(session.code) match your assistant? Let it read this document and edit at its selection for up to 10 minutes?\n\(session.surface.localName)"
+        (doing, phase) = ("Waiting for your approval", .asking(question))
+        say(question)
+    }
+
+    func answer(_ yes: Bool, for request: Int, beganAt: Double = now(), mouse: Bool = false) {
+        // A click or key that was on its way before the question appeared is no yes.
+        guard request == pendingQuestion, (!yes && !mouse) || min(beganAt, now()) > askedAt + 1 else { return }
         if let host {
-            guard yes, !host.expired, Agents.hostAllowed(), host.surface.current() else { return stop() }
-            host.approve()
+            guard yes, host.approve() else { return stop() }
             stayAwake()
             (doing, phase) = ("Local assistant · \(host.surface.localName)", .working)
             return
@@ -761,7 +800,17 @@ final class Worker: ObservableObject {
         (phase, doing, ignoreMovesUntil) = (.working, yes ? "Continuing" : "Thinking", now() + 1)
         let ticket = hands.ticket, message: [String: Any] = ["type": "answer", "id": question, "yes": yes]
         // The bar must be out of the way first, or it is in front of the very button it allows.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { if ticket == self.hands.ticket { self.harness.send(message) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+            guard ticket == hands.ticket else { return }
+            // They may have answered from another app.
+            guard let app, NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier, !Behind.isBehind(app.processIdentifier) else { return harness.send(message) }
+            bringForward(app, until: now() + 2) { [self] inFront in
+                guard ticket == hands.ticket else { return }
+                if inFront { return harness.send(message) }
+                halt()
+                end(.problem("\(app.localizedName ?? "The app") did not come to the front. Click it, then ask again."))
+            }
+        }
     }
 
     func pauseForPointClarification() {
@@ -791,6 +840,7 @@ final class Worker: ObservableObject {
         if job.confirmed { (job.selection, asked) = (asked, nil) }
         // A step for the app before this one, or for a list that is gone.
         var stale = frame < firstSeq && action != "open"
+        if job.confirmed, let askedIn, askedIn != app.processIdentifier { stale = true }
         if let n = m["n"] as? Int {
             job.entry = lists.first { $0.id == m["table"] as? String }?.entries.first { $0.element.n == n }
             stale = stale || job.entry == nil
@@ -868,7 +918,7 @@ final class Worker: ObservableObject {
     static func words(_ action: String, _ name: String?, _ job: Job) -> String {
         let signs = ["cmd": "Command", "control": "Control", "option": "Option", "shift": "Shift", "delete": "Backspace"]
         switch action {
-        case "press", "click", "focus": return name.map { "Pressing \($0)" } ?? "Clicking"
+        case "press", "click", "focus": return name.map { "Pressing “\($0)”" } ?? "Clicking"
         case "type": return "Typing"
         case "insert": return "Inserting at the selection"
         case "keys": return "Pressing " + job.keys.map { signs[Keys.name($0) ?? $0] ?? $0.capitalized }.joined(separator: "+")

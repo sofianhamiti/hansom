@@ -4,7 +4,7 @@ import Testing
 @testable import Hansom
 
 /// No desktop, AX calls, listener, assistant process or provider.
-private final class FixtureWindow: HostSurface {
+final class FixtureWindow: HostSurface {
     let localName = "Test window"
     var document = HostDocument("one 🐈 two", selection: NSRange(location: 4, length: 2))!
     var available = true, permitted = true, writes = 0, reads = 0

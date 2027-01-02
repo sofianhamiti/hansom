@@ -1,16 +1,13 @@
 import AppKit
+import AVFoundation
 import Testing
 @testable import Hansom
 
 /// A bar that believes it is on the screen, and never is.
 final class HiddenBar: Bar {
     private var shown = false
-    /// As on the screen, one window at a time has the keyboard.
-    private static weak var keyed: HiddenBar?
-    private var key: Bool {
-        get { Self.keyed === self }
-        set { Self.keyed = newValue ? self : nil }
-    }
+    /// Each fixture has its own desktop. A different test cannot take its keyboard.
+    private var key = false
     override var isVisible: Bool { shown }
     override var isKeyWindow: Bool { key }
     override func orderFrontRegardless() { shown = true }
@@ -19,9 +16,17 @@ final class HiddenBar: Bar {
         alphaValue = 0
         super.orderFrontRegardless()
     }
-    override func makeKey() { key = shown && canBecomeKey }
-    override func orderOut(_ sender: Any?) {
-        super.orderOut(sender)
+    override func makeKey() {
+        guard !key, shown, canBecomeKey else { return }
+        key = true
+        windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    }
+    private(set) var continues = 0
+    override func continueTask() { continues += 1; super.continueTask() }
+    var delaysEditor = false
+    override func typeHere() { if !delaysEditor { super.typeHere() } }
+    override func hideWindow(_ sender: Any?) {
+        super.hideWindow(sender)
         shown = false
         clickElsewhere()
     }
@@ -35,16 +40,25 @@ final class HiddenBar: Bar {
 /// Hears what the test says.
 final class FakeVoice: Voice {
     var says = "", slow = 0.0
-    private var turn = 0
-    override func listen() { (turn, heard, listening) = (turn + 1, "", true) }
-    override func cancel() { (turn, heard, listening) = (turn + 1, "", false) }
-    @MainActor override func finish() async -> String? {
-        guard listening else { return nil }
-        let mine = turn
-        try? await Task.sleep(for: .seconds(slow))
-        guard mine == turn else { return nil }
-        cancel()
-        return says
+    private(set) var decodes = 0
+    var fails = false
+    override func listen() {
+        guard !listening else { return }
+        let sound = Sound()
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000)!
+        buffer.frameLength = 8000
+        buffer.floatChannelData![0].initialize(repeating: 0, count: 8000)
+        _ = sound.add(buffer)
+        record(sound) { [self] _ in
+            let (words, failure, delay) = await MainActor.run {
+                decodes += 1
+                return (says, fails, slow)
+            }
+            if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+            if failure { throw CocoaError(.fileReadUnknown) }
+            return words
+        }
     }
 }
 
@@ -65,8 +79,18 @@ final class FakeVoice: Voice {
     var editor: NSTextView? { bar.firstResponder as? NSTextView }
     func type(_ text: String) { editor?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
     func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], _ text: String = "") {
-        bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+        bar.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: bar.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
     }
+    func click(at point: NSPoint, count: Int = 1) async throws {
+        bar.pointer = { point }
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            bar.sendEvent(NSEvent.mouseEvent(with: type, location: bar.convertPoint(fromScreen: point), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: bar.windowNumber, context: nil,
+                eventNumber: 0, clickCount: count, pressure: 1)!)
+        }
+        try await settle()
+    }
+
     /// The harness says that the task is over.
     func end(_ text: String, ok: Bool = true) {
         worker.phase = .working
@@ -144,8 +168,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
             try await desk.settle()
             #expect(!desk.bar.isVisible && desk.bar.model.text == "and then", "\(way)")
             desk.bar.open()
-            // After the shortcut it goes on from there; Esc, Command-W and the x end it.
-            #expect(desk.worker.phase == (way == .shortcut ? .answer("42") : .idle) && desk.worker.known == (way == .shortcut) && desk.editor?.string == "and then", "\(way)")
+            #expect(desk.worker.phase == .answer("42") && desk.worker.known && desk.editor?.string == "and then", "\(way)")
             desk.bar.new()
             #expect(desk.worker.phase == .idle && !desk.worker.known)
             desk.worker.showLast()
@@ -158,7 +181,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.bar.open()
         desk.bar.clickElsewhere()
         try await desk.settle()
-        #expect(desk.bar.isVisible && desk.bar.frame.height == 32 && desk.worker.phase == .answer("42"))  // a pill: what it did can be seen
+        #expect(desk.bar.isVisible && desk.bar.frame.height == 56 && desk.worker.phase == .answer("42"))  // a pill: what it did can be seen
         desk.bar.open()
         try await desk.settle()
         #expect(desk.bar.frame.height > 60 && desk.editor != nil)
@@ -196,15 +219,18 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.type("later")
         desk.worker.phase = .working  // for another assistant
         try await desk.settle()
-        #expect(desk.editor == nil && !desk.bar.canBecomeKey && desk.bar.frame.height == 32)  // a pill
+        let compactHeight = desk.bar.frame.height
+        #expect(desk.editor == nil && !desk.bar.canBecomeKey && compactHeight == 56)  // a pill
         desk.worker.phase = .paused(goesOn: nil)
         try await desk.settle()
-        #expect(desk.editor == nil && desk.bar.frame.height == 32)
+        #expect(desk.bar.frame.height > compactHeight)  // the words are there to send, and no Resume goes past them
         desk.bar.change()
         #expect(desk.editor?.string == "later")
         desk.press(53)
+        desk.bar.sendEvent(NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: desk.bar.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53)!)
         try await desk.settle()
-        #expect(desk.worker.phase == .paused(goesOn: nil) && desk.bar.isVisible && desk.bar.frame.height == 32 && desk.bar.model.text == "later")
+        #expect(desk.worker.phase == .stopped && desk.bar.isVisible && desk.bar.model.text == "later")
         desk.worker.phase = .asking("Press Delete?")
         desk.press(53)
         #expect(desk.worker.phase == .asking("Press Delete?"))  // that Esc is for the worker, which sees it in every app
@@ -302,7 +328,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.bar.open(desk.worker.recent(5)[0])
         #expect(desk.worker.phase == .answer("28 degrees.") && desk.bar.model.text == "And on Sunday?")
         desk.bar.leaveForGood()
-        #expect(desk.worker.phase == .idle && !desk.worker.goesOn)
+        #expect(desk.worker.phase == .answer("28 degrees.") && desk.worker.goesOn && desk.bar.model.text == "And on Sunday?")
         // The cross asks once more, in its place; the logs go too. Clicked as a mouse does, where they are.
         desk.bar.open(desk.worker.recent(5)[0])
         desk.bar.leave()
@@ -315,7 +341,8 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 desk.bar.sendEvent(NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: 0, windowNumber: desk.bar.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
             }
         }
-        try await click(554, up: -26)
+        desk.bar.list(true)  // Recent in the More menu.
+        try await desk.settle()
         #expect(desk.bar.lists && desk.bar.model.earlier.map(\.title) == ["Weather in Tulum?", "Stopped", "Old one"])
         try await click(574, up: 106)
         #expect(desk.bar.model.sure == one && desk.worker.recent(5).count == 3)
@@ -386,7 +413,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         try await desk.settle(0.1)
         #expect(desk.bar.model.text == "a flat in Lisbon" && desk.bar.isVisible)
         desk.bar.listen()
-        desk.bar.heard(start: false)
+        desk.bar.finishRecording()
         try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon" })
         #expect(desk.worker.phase == .idle && desk.bar.model.text == "a flat in Lisbon in Lisbon")
         // Elsewhere before the last words are read, a Return that was typed starts nothing.
@@ -395,32 +422,209 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.press(36, [], "\r")
         desk.bar.clickElsewhere()
         desk.bar.open()
-        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon" })
-        #expect(desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon" && desk.worker.phase == .idle)
+        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon0" })
+        #expect(desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon0" && desk.worker.phase == .idle)
         // A letter, then Send: the letter is there, and nothing has started without it.
+        desk.voice.says = "near transit"
         desk.bar.listen()
-        desk.press(29, [], "0")
-        desk.bar.heard(start: true)
-        try await desk.settle(until: { desk.bar.model.text.hasSuffix("in Lisbon0") })
-        #expect(desk.bar.model.text.hasSuffix("in Lisbon0") && desk.worker.phase == .idle)
-        // A letter, then Return: both, in this order.
+        desk.press(7, [], "x")
+        desk.bar.finishRecording()
+        let edited = "a flat in Lisbon in Lisbon in Lisbon0 near transitx"
+        try await desk.settle(until: { !desk.voice.listening && desk.bar.input == edited })
+        #expect(desk.bar.input == edited && desk.worker.phase == .idle)
+        // A Return pressed before the transcript is ready must not send the edits.
+        desk.voice.says = "in Lisbon"
         desk.bar.listen()
         desk.press(29, [], "1")
         desk.press(36, [], "\r")
-        try await desk.settle(until: { desk.worker.phase != .idle })
-        #expect(desk.bar.model.text.hasSuffix("in Lisbon1"))  // sent, and given back as no AI is set up
+        try await desk.settle(until: { desk.bar.model.text.hasSuffix("in Lisbon1") })
+        #expect(desk.worker.phase == .idle)
+        desk.press(36, [], "\r")
         #expect(desk.worker.phase != .idle)
         desk.voice.problem = "No microphone was found."
         desk.bar.leave()
         #expect(desk.voice.problem == nil)
     }
 
-    @Test func aClickMeantForStopStartsNothing() {
+    @Test func releaseDecodesOnceAndLeavesAnEditableDraft() async throws {
         let desk = Desk()
-        desk.end("42")
-        let click = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-        desk.bar.sendEvent(click)
-        #expect(now() < desk.worker.endedAt + 0.5 && desk.worker.phase == .answer("42"))
+        desk.bar.open()
+        desk.type("Find")
+        desk.voice.says = "a quiet street"
+        desk.voice.slow = 0.05
+        desk.bar.hold()
+        try await desk.settle(0.35)
+        #expect(desk.voice.decodes == 0 && desk.bar.input == "Find")
+        desk.bar.release()
+        desk.bar.finishRecording()
+        #expect(desk.voice.transcribing)
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.voice.decodes == 1 && desk.bar.input == "Find a quiet street")
+        #expect(desk.worker.phase == .idle && desk.editor != nil)
+    }
+
+    @Test(arguments: [true, false]) func leavingDuringDictationKeepsEditsAndCancelsSend(afterDecode: Bool) async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.type("Find")
+        desk.voice.says = "red"
+        desk.voice.slow = 0.05
+        desk.bar.listen()
+        desk.bar.delaysEditor = true
+        desk.bar.makeFirstResponder(nil)
+        desk.press(7, [], "x")
+        desk.press(51, [], "\u{7f}")
+        desk.press(36, .shift, "\r")
+        desk.press(14, [], "é")
+        desk.press(36, [], "\r")
+        desk.bar.finishRecording()
+        if afterDecode {
+            try await desk.settle(until: { desk.bar.input == "Find red" })
+            #expect(desk.bar.input == "Find red")
+            desk.press(11, [], "b")
+            desk.bar.orderOut(nil)
+        } else { desk.bar.clickElsewhere() }
+        let expected = afterDecode ? "Find red\néb" : "Find red\né"
+        try await desk.settle(until: { desk.bar.input == expected })
+        #expect(desk.bar.input == expected && desk.worker.phase == .idle)
+        #expect(!desk.bar.isKeyWindow && !desk.bar.isVisible && desk.voice.decodes == 1)
+        desk.bar.delaysEditor = false
+        desk.bar.open()
+        try await desk.settle()
+        #expect(desk.editor?.string == expected)
+    }
+
+    @Test func theFirstEditAfterDecodeWaitsForTheField() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.voice.says = "Find red"
+        desk.bar.delaysEditor = true
+        desk.bar.makeFirstResponder(nil)
+        desk.bar.hold()
+        desk.bar.release()
+        try await desk.settle(until: { !desk.voice.listening && desk.bar.input == "Find red" })
+        #expect(desk.editor == nil)
+        desk.press(7, [], "x")
+        // No further key or focus call is needed for the pending edit to become visible.
+        try await desk.settle(until: { desk.bar.input == "Find redx" })
+        #expect(desk.bar.input == "Find redx")
+        #expect(desk.voice.decodes == 1 && desk.worker.phase == .idle)
+    }
+
+    @Test func failedDecodePreservesTheDraftAndDoesNotSend() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.type("Existing draft")
+        desk.voice.fails = true
+        desk.bar.listen()
+        desk.bar.send()
+        desk.bar.finishRecording()
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.voice.decodes == 1 && desk.voice.problem != nil)
+        #expect(desk.bar.input == "Existing draft" && desk.worker.phase == .idle)
+
+        desk.voice.slow = 0.04
+        desk.bar.listen()
+        desk.press(29, [], "0")
+        desk.press(36, [], "\r")
+        try await desk.settle(until: { desk.bar.input.hasSuffix("0") })
+        #expect(desk.bar.input == "Existing draft0" && desk.worker.phase == .idle)
+    }
+
+    @Test func cancelledDecodeCannotOverwriteTheNextRecording() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.voice.says = "old task"
+        desk.voice.slow = 0.3
+        desk.bar.listen()
+        desk.bar.send()
+        try await desk.settle(until: { desk.voice.decodes == 1 })
+        desk.bar.drop()
+        desk.voice.says = "new task"
+        desk.voice.slow = 0
+        desk.bar.hold()
+        desk.bar.release()
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.voice.decodes == 2 && desk.bar.input == "new task" && desk.worker.phase == .idle)
+    }
+
+    @Test func aRepeatedClickOnANewStopIsIgnored() throws {
+        let desk = Desk()
+        desk.worker.phase = .working
+        desk.worker.overBar = { true }
+        desk.worker.overStop = { true }
+        let click = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left))
+        click.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
+        click.setIntegerValueField(.mouseEventClickState, value: 2)
+        #expect(click.getIntegerValueField(.mouseEventClickState) == 2)
+        desk.worker.input.told(.clicked, click)
+        #expect(desk.worker.phase == .working)
+        click.setIntegerValueField(.mouseEventClickState, value: 1)
+        desk.worker.input.told(.clicked, click)
+        #expect(desk.worker.phase == .stopped)
+    }
+
+    @Test func aDoubleClickStillReachesSelectableText() async throws {
+        final class Words: NSTextView {
+            var clicks: [Int] = []
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+            override func mouseDown(with event: NSEvent) { clicks.append(event.clickCount) }
+            override func mouseUp(with event: NSEvent) {}
+        }
+        let desk = Desk(), words = Words(frame: NSRect(x: 0, y: 0, width: 100, height: 36))
+        defer { desk.bar.orderOut(nil) }
+        desk.bar.ghost()
+        desk.bar.show()
+        try await desk.settle()
+        words.string = "Select a word"
+        words.isSelectable = true
+        words.isEditable = false
+        try #require(desk.bar.contentView).addSubview(words)
+        let spot = desk.bar.convertPoint(toScreen: words.convert(NSPoint(x: 10, y: 10), to: nil))
+        try await desk.click(at: spot, count: 2)
+        #expect(words.clicks == [2])
+    }
+
+    @Test(arguments: [true, false]) func aQuestionNeedsAFreshClickAfterItAppears(_ yes: Bool) async throws {
+        // Route a press through the panel and invoke the same action as the rendered decision button.
+        final class Decision: NSView {
+            var choose: () -> Void = {}
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+            override func mouseDown(with event: NSEvent) {}
+            override func mouseUp(with event: NSEvent) { choose() }
+        }
+        let desk = Desk(), window = FixtureWindow(), decision = Decision(frame: NSRect(x: 0, y: 0, width: 40, height: 28))
+        defer { desk.bar.orderOut(nil) }
+        desk.bar.ghost()
+        desk.bar.show()
+        try await desk.settle()
+        func event(_ type: NSEvent.EventType, at time: Double, count: Int = 1) throws {
+            let point = decision.convert(CGPoint(x: 10, y: 10), to: nil)
+            desk.bar.sendEvent(try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: time, windowNumber: desk.bar.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)))
+        }
+        try #require(desk.bar.contentView).addSubview(decision)
+        var activations = 0
+        decision.choose = {
+            activations += 1
+            if let request = desk.worker.pendingQuestion { desk.bar.answerButton(yes, for: request) }
+        }
+        try event(.leftMouseDown, at: now())
+        desk.worker.askForDocumentAccess(window.session())
+        let request = try #require(desk.worker.pendingQuestion)
+        let early = now()
+        try await desk.settle(1.06)
+        try event(.leftMouseUp, at: now())
+        #expect(activations == 1 && desk.worker.pendingQuestion == request)
+        try event(.leftMouseDown, at: early)
+        try event(.leftMouseUp, at: now())
+        #expect(activations == 2 && desk.worker.pendingQuestion == request)
+        try event(.leftMouseDown, at: now(), count: 2)
+        try event(.leftMouseUp, at: now(), count: 2)
+        #expect(activations == 2 && desk.worker.pendingQuestion == request)
+        try event(.leftMouseDown, at: now())
+        try event(.leftMouseUp, at: now())
+        #expect(activations == 3 && desk.worker.phase == (yes ? .working : .stopped))
     }
 
     /// One line of text, typed or spoken: the bar keeps its height all the way.
@@ -430,7 +634,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         func measure(_ state: String, _ seconds: Double = 0.1) async throws {
             for _ in 0..<Int(seconds / 0.01) {
                 try await desk.settle(0.01)
-                heights[state, default: []].formUnion([desk.bar.frame.height, desk.bar.frame.width / 600 * 52])
+                heights[state, default: []].formUnion([desk.bar.frame.height, desk.bar.frame.width / 600 * 101])
             }
         }
         (desk.voice.says, desk.voice.slow) = (words, 0.15)
@@ -439,19 +643,19 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         try await measure("empty")
         desk.voice.listen()
         try await measure("held")
-        desk.voice.heard = "Find a quiet"
-        try await measure("words")
-        desk.voice.heard = "Find a quiet flat in this one"
-        try await measure("more words")
+        desk.voice.hears = true
+        desk.voice.level.now = 0.8
+        try await measure("loud")
+        #expect(desk.voice.decodes == 0 && desk.bar.model.text.isEmpty)
         desk.bar.model.held = false
         desk.bar.open()
-        desk.bar.heard(start: false)
+        desk.bar.finishRecording()
         try await measure("let go, then the final words", 0.3)
         #expect(desk.bar.model.text == words && desk.editor != nil)
         try await measure("typed")
         desk.bar.model.text = ""
         try await measure("sent")
-        #expect(heights.values.allSatisfy { $0 == [52] }, "\(heights)")
+        #expect(heights.values.allSatisfy { $0 == [101] }, "\(heights)")
     }
 
     @Test func theLineUnderTheAnswerFeelsThePointerAlsoWithoutTheKeyboard() async throws {
@@ -500,7 +704,7 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         d.press(125)  // down, in the empty field
         try await d.settle(0.3)
         #expect(d.bar.lists && d.bar.model.earlier.map(\.id) == ids && d.bar.model.chosen == ids[0])
-        #expect(d.bar.frame.height < 420 && d.bar.frame.width == (side ? 340 : 600))
+        #expect(d.bar.frame.height < 420 && d.bar.frame.width == (side ? 371 : 600))
         #expect(try top() == 0)
 
         for _ in 0..<turns { d.press(125) }
@@ -575,6 +779,61 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         #expect(try files().isEmpty)
     }
 
+    /// Click the small window, talk, read, send: the dark button is at one place, and a double-click never counts twice.
+    @Test func theDarkButtonChangesATaskFromOnePlace() async throws {
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain, saved = defaults.volatileDomain(forName: domain)
+        defaults.setVolatileDomain(saved.merging(["barPlace": "{0, 8}"]) { _, new in new }, forName: domain)
+        let desk = Desk()
+        defer { desk.bar.orderOut(nil); defaults.setVolatileDomain(saved, forName: domain) }
+        desk.worker.known = true
+        desk.voice.says = "Use the second document"
+        desk.bar.ghost()
+        desk.bar.show()
+        desk.worker.phase = .working
+        try await desk.settle(0.16)
+        let small = desk.bar.frame, stop = desk.bar.dockStop, dark = CGPoint(x: stop.midX, y: stop.midY)
+        try #require(small.size == NSSize(width: 371, height: 56) && small.contains(stop) && stop.width == 34)
+        let words = CGPoint(x: small.minX + 90, y: small.midY)
+        desk.bar.pointer = { words }
+        desk.worker.overBar = { true }
+        #expect(!desk.worker.overStop())
+        desk.worker.input.told(.clicked, try #require(CGEvent(source: nil)))
+        #expect(desk.worker.phase == .working)  // The panel still owns this press.
+        try await desk.click(at: words)
+        #expect(desk.worker.phase == .paused(goesOn: nil) && desk.bar.model.opened && desk.editor != nil)
+        #expect(desk.bar.frame.maxX == small.maxX && desk.bar.frame.width == 600)
+        // The microphone is beside it: one click to talk, one when done.
+        let mic = CGPoint(x: dark.x - 42, y: dark.y)
+        try await desk.click(at: mic)
+        #expect(desk.voice.listening && desk.voice.decodes == 0)
+        try await desk.click(at: mic, count: 2)
+        try await desk.click(at: dark)  // nothing goes on while the microphone is on
+        #expect(desk.voice.listening && desk.voice.decodes == 0 && desk.worker.phase == .paused(goesOn: nil))
+        try await desk.click(at: mic)
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.bar.input == desk.voice.says && desk.editor?.string == desk.voice.says && desk.worker.phase == .paused(goesOn: nil))
+        try await desk.click(at: dark, count: 2)  // The words appeared between the clicks.
+        #expect(desk.bar.input == desk.voice.says && desk.worker.phase == .paused(goesOn: nil) && desk.voice.decodes == 1)
+        try await desk.settle(0.5)
+        try await desk.click(at: dark)
+        // The fixture has no configured model; only a fresh Send reaches this error.
+        guard case .problem = desk.worker.phase else { Issue.record("The dark button did not send the words"); return }
+    }
+
+    @Test func escapeDropsARecordingAndKeepsTheDraftAndTheTask() async throws {
+        let desk = Desk()
+        defer { desk.bar.orderOut(nil) }
+        desk.bar.ghost()
+        desk.bar.show()
+        desk.worker.phase = .working
+        desk.bar.model.text = "Earlier draft"
+        desk.bar.listen()
+        try await desk.settle()
+        desk.press(53)
+        try await desk.settle()
+        #expect(!desk.voice.listening && desk.voice.decodes == 0 && desk.bar.input == "Earlier draft" && desk.worker.phase == .paused(goesOn: nil))
+    }
+
     /// A real click at the same screen point stops a paused task, whichever corner holds the bar.
     @Test func atASideATaskCanBeChangedAndStopped() async throws {
         let d = Desk(), free = NSScreen.withPointer.visibleFrame
@@ -582,14 +841,6 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
         let saved = defaults.volatileDomain(forName: domain)
         defer { d.bar.orderOut(nil); defaults.setVolatileDomain(saved, forName: domain) }
-        func click(at point: NSPoint) async throws {
-            d.bar.pointer = { point }
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                d.bar.sendEvent(NSEvent.mouseEvent(with: type, location: d.bar.convertPoint(fromScreen: point), modifierFlags: [], timestamp: 0,
-                                                   windowNumber: d.bar.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
-            }
-            try await d.settle()
-        }
         for right in [false, true] {
             for top in [false, true] {
                 let offset = NSPoint(x: right ? 100_000 : -100_000, y: top ? -8 : 8)
@@ -602,8 +853,8 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 d.worker.phase = .working
                 try await d.settle(0.16)
                 let frame = d.bar.frame, stop = d.bar.dockStop, point = NSPoint(x: stop.midX, y: stop.midY)
-                #expect(frame.width * frame.height < 8_000 && frame.contains(stop))
-                #expect(stop.width >= 44 && stop.height >= 24)
+                #expect(frame.width == 371 && frame.height <= 120 && frame.contains(stop))
+                #expect(stop.width == 34 && stop.height == 34)
                 #expect(right ? frame.maxX == free.maxX - 8 : frame.minX == free.minX + 8)
                 #expect(top ? frame.maxY == free.maxY - 8 : frame.minY == free.minY + 8)
                 d.bar.pointer = { NSPoint(x: stop.minX - 2, y: point.y) }
@@ -618,32 +869,31 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
                 d.worker.doing = "Pressing a button with a name much longer than what fits at the side of the screen"
                 try await d.settle()
                 let long = d.bar.frame.size
-                #expect(long.height > frame.height && d.bar.dockStop == stop && d.worker.overStop())
-                var paused = NSRect.zero
+                #expect(long == frame.size && d.bar.dockStop == stop && d.worker.overStop())
                 for goesOn in [nil, 3] {
                     d.worker.phase = .paused(goesOn: goesOn)
                     try await d.settle()
-                    paused = d.bar.frame
-                    #expect(paused.height > frame.height && d.bar.dockStop == stop && d.worker.overStop())
+                    #expect(d.bar.frame == frame)
                 }
-                // Change is the button directly above Continue. Both are 24 pt tall.
-                let changeY = top ? paused.minY + 9 + 24 + 4 + 12 : stop.maxY + 4 + 24 + 4 + 12
-                try await click(at: NSPoint(x: paused.midX, y: changeY))
+                #expect(d.bar.dockStop == stop)
+                try await d.click(at: NSPoint(x: frame.minX + 90, y: frame.midY))
                 #expect(d.worker.phase == .paused(goesOn: nil) && d.bar.model.opened && d.editor != nil)
-                d.press(53)
+                #expect(top ? d.bar.frame.maxY == frame.maxY : d.bar.frame.minY == frame.minY)
+                d.bar.leave()
                 d.bar.ghost()
+                d.worker.phase = .paused(goesOn: 3)
                 try await d.settle()
-                #expect(d.bar.dockStop == stop && d.worker.phase == .paused(goesOn: nil))
-                try await click(at: point)
+                #expect(d.bar.frame == frame && d.bar.dockStop == stop)
+                try await d.click(at: point)
                 #expect(d.worker.phase == .stopped)
                 if ProcessInfo.processInfo.environment["HANSOM_DOCK_MEASURE"] != nil {
-                    print("dock right=\(right) top=\(top) working=\(frame) wait=\(waiting) long=\(long) paused=\(paused) Stop=\(stop) click=\(point)")
+                    print("dock right=\(right) top=\(top) working=\(frame) wait=\(waiting) long=\(long) Stop=\(stop) click=\(point)")
                 }
             }
         }
     }
 
-    @Test func atASideThePillStandsUprightAndAClickOpensIt() async throws {
+    @Test func atASideAClickOpensTheSmallWindow() async throws {
         let d = Desk(), free = NSScreen.withPointer.visibleFrame
         d.bar.open()
         d.end("Done.")
@@ -665,18 +915,18 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
             d.bar.open()
             try await d.settle()
             try await drop(right ? free.maxX - d.bar.frame.width + 40 : free.minX - 40, free.midY, by: NSPoint(x: 200, y: 24))  // the empty field
-            #expect(d.bar.model.side && d.editor != nil && d.bar.frame.width == 340 && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8))
+            #expect(d.bar.model.side && d.editor != nil && d.bar.frame.width == 371 && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8))
             d.bar.clickElsewhere()
             try await d.settle(0.3)
-            #expect(d.bar.frame.size == NSSize(width: 44, height: 71) && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8), "\(d.bar.frame)")
+            #expect(d.bar.frame.size == NSSize(width: 371, height: 56) && (right ? d.bar.frame.maxX == free.maxX - 8 : d.bar.frame.minX == free.minX + 8), "\(d.bar.frame)")
             d.bar.open()
             try await d.settle(0.3)
-            #expect(d.bar.frame.width == 340 && !d.bar.model.folded)
+            #expect(d.bar.frame.width == 371 && !d.bar.model.folded)
         }
         d.bar.clickElsewhere()
         try await d.settle(0.3)
         try await drop(free.midX, free.midY)
-        #expect(!d.bar.model.side && d.bar.frame.size == NSSize(width: 430, height: 32), "\(d.bar.frame)")
+        #expect(!d.bar.model.side && d.bar.frame.size == NSSize(width: 371, height: 56), "\(d.bar.frame)")
         for corner in [NSPoint(x: free.maxX, y: free.minY - 20), NSPoint(x: free.minX - 20, y: free.maxY)] {  // never out of the screen, open or not
             try await drop(corner.x, corner.y)
             #expect(free.contains(d.bar.frame))
@@ -805,22 +1055,24 @@ extension BarTests {
         let h = try await History(side: side), d = h.desk
         defer { h.gone() }
         let days = d.bar.model.earlier.indices.filter(d.bar.startsDay)
-        var seen = 0
         for part in [1, 0.2, 0.45, 0.8, 0, 0.6] {
             try await h.drag(to: part)
-            let y = h.top + h.scroll.documentVisibleRect.height - 14  // 28 above the edge of the bar
-            var under: Int?, at = 0.0
-            for i in h.ids.indices {
-                if days.contains(i) { at += BarView.day }
-                if at + 3 < y, y < at + BarView.row - 3 { under = i }
-                at += BarView.row
+            /// The row at that height in the window, if it is not the edge of one or a day.
+            func under(_ up: Double) -> Int? {
+                let y = h.top + h.scroll.documentVisibleRect.height + 14 - up  // the list ends 14 above the edge of the bar
+                var at = 0.0
+                for i in h.ids.indices {
+                    if days.contains(i) { at += BarView.day }
+                    if at + 3 < y, y < at + BarView.row - 3 { return i }
+                    at += BarView.row
+                }
+                return nil
             }
-            guard let under else { continue }
-            h.click(x: h.edge - 26, y: 28)
-            #expect(d.bar.model.sure == h.ids[under], "\(part): \(under), not \(h.ids.firstIndex { $0 == d.bar.model.sure } ?? -1)")
-            seen += 1
+            // Where the days begin depends on the time of the test: higher up there is a row.
+            let up = try #require([28.0, 44, 60].first { under($0) != nil }), row = under(up)!
+            h.click(x: h.edge - 26, y: up)
+            #expect(d.bar.model.sure == h.ids[row], "\(part): \(row), not \(h.ids.firstIndex { $0 == d.bar.model.sure } ?? -1)")
         }
-        #expect(seen > 3)
     }
 
     /// Point and speaking take the place of the list: its question is gone, and Return is for them.

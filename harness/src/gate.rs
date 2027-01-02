@@ -46,6 +46,10 @@ res! {
     BUY_LABEL = r"(?i)^(?:cumpără|köp nu|купити|קנייה)$";
     /// With such a button around, Return is not for the one that deletes.
     KEEPS = r"(?i)^\s*(?:save|update|add|create|done|ok)\b";
+    /// A number and its unit: "2 s", "1 min", "11:00:12".
+    COUNTED = r"\d+(?:[:.,]\d+)*\s*\p{L}*";
+    /// A button that stores what a form holds.
+    SAVES = r"(?i)^\s*(?:save|update|create|enregistrer|guardar|salvar|salva|speichern|opslaan|zapisz|保存|儲存)\b";
     /// A button that settles something, whatever it is about.
     CONFIRMS = r"(?i)\bconfirm\b|^(?:confirmer|confirmar|conferma|bestätigen|确认|確認(?:する)?)$";
     /// The same on a button; "Complete guide" is a link to read.
@@ -193,6 +197,72 @@ fn commits(e: &El, drag: bool) -> bool {
             && (hit(&YES, e.name()) || foreign && !hit(&NO, e.name()))
 }
 
+/// A Save that was pressed: where, which button, and what stood on the page. The same again, with all of that still
+/// there and nothing edited, may store it twice.
+pub struct Saved {
+    page: String,
+    button: (String, String, usize),
+    texts: Vec<String>,
+}
+
+impl Saved {
+    /// `l`: the list that `on` is from.
+    pub fn new(app: &str, c: &Cmd, on: Option<&El>, l: &List) -> Option<Self> {
+        let e = on.filter(|e| e.kind() == "button" && hit(&SAVES, e.name()))?;
+        let texts = l.els.iter().filter(|e| e.page || !l.in_browser()).filter_map(text_of).map(Self::still).collect();
+        matches!(c.what, Do::Press(_) | Do::Click { .. }).then(|| Self {
+            page: Self::page(app, l),
+            button: Self::which(e, l),
+            texts,
+        })
+    }
+
+    /// Without what a clock or a counter changes by itself.
+    fn still(text: &str) -> String {
+        COUNTED.replace_all(text, "").into_owned()
+    }
+
+    pub fn page(app: &str, l: &List) -> String {
+        format!("{app}\t{}", l.place().unwrap_or(""))
+    }
+
+    /// By its name, and how many of that name are before it.
+    fn which(e: &El, l: &List) -> (String, String, usize) {
+        let same = |o: &&El| o.kind() == "button" && (o.name(), &o.dialog) == (e.name(), &e.dialog);
+        let before = l.els.iter().filter(same).take_while(|o| o.n != e.n).count();
+        (e.name().into(), e.dialog.clone(), before)
+    }
+
+    pub fn same(&self, o: &Self) -> bool {
+        (&self.page, &self.button) == (&o.page, &o.button)
+    }
+
+    pub fn is_on(&self, page: &str) -> bool {
+        self.page == page
+    }
+
+    /// Nothing that was there is gone. Of another page it is not known.
+    pub fn stands(&self, app: &str, l: &List) -> bool {
+        let there = |t: &String| {
+            l.els.iter().filter_map(text_of).any(|s| Self::still(s) == *t)
+                || l.above.iter().chain(&l.below).any(|s| Self::still(s).contains(t))
+        };
+        self.page != Self::page(app, l)
+            || l.els.iter().any(|e| Self::which(e, l) == self.button) && self.texts.iter().all(there)
+    }
+}
+
+/// Changes what a form holds. Opening a menu does not, picking from it does.
+pub fn edits(c: &Cmd, on: Option<&El>) -> bool {
+    let picks = ["option", "menuitem", "checkbox", "radiobutton", "incrementor", "slider"];
+    match &c.what {
+        Do::Type(..) | Do::Insert(..) | Do::Drag(..) => true,
+        Do::Press(_) | Do::Click { .. } => on.is_some_and(|e| picks.contains(&e.kind().as_str())),
+        Do::Keys(k) => !k.iter().any(|k| ["cmd", "escape", "return", "tab"].contains(&k.as_str())),
+        _ => false,
+    }
+}
+
 /// A terminal, or an app or a task with another AI agent in it.
 pub fn other_agent(text: &str) -> bool {
     hit(&TERMINAL, text) || hit(&AGENT, text)
@@ -229,6 +299,8 @@ pub enum Verdict {
     Run,
     /// The question for the person.
     Ask(String),
+    /// A risky action has no identifiable control the person could approve.
+    NeedsTarget,
     Never(&'static str),
 }
 
@@ -308,20 +380,47 @@ pub fn judge(c: &Cmd, l: &Look) -> (Verdict, Option<String>) {
     let lines = typed.contains(['\n', '\r']) && (shell || !matches!(c.what, Do::Insert(..)));
     let returns = c.has_key(&["return"]) || lines;
     let one_key = match &c.what {
-        Do::Keys(k) => k.len() == 1 && k[0].chars().count() == 1,
-        Do::Type(..) | Do::Insert(..) => typed.trim().chars().count() == 1,
-        _ => false,
-    };
-    let approves = (terminal || l.apps.iter().any(|a| hit(&AGENT, a)))
+        Do::Keys(k) if k.len() == 1 => Some(k[0].as_str()),
+        // One sign, and at most the Return after it: anything else is shown as it is.
+        Do::Type(..) | Do::Insert(..) => Some(typed.strip_suffix('\n').unwrap_or(typed)),
+        _ => None,
+    }
+    .filter(|s| s.chars().count() == 1 && !s.trim().is_empty());
+    let app = l.apps.first().map(String::as_str).filter(|s| !s.is_empty()).unwrap_or("the app");
+    let approval = l.on.filter(|e| !e.is_field()).and_then(|e| e.names().into_iter().find(|n| hit(&APPROVES, n)));
+    if (terminal || l.apps.iter().any(|a| hit(&AGENT, a)))
         && !types
-        && l.on.is_some_and(|e| !e.is_field() && e.names().iter().any(|n| hit(&APPROVES, n)));
-    if approves || terminal && one_key {
-        return ask(format!("Another tool may be asking for your permission. Go on with “{}”?", cut(&c.raw, 80)));
+        && let Some(name) = approval
+    {
+        let action = match &c.what {
+            Do::Press(_) | Do::Click { .. } => format!("Press “{}”", cut(name, 80)),
+            Do::Keys(keys) => format!("Press {} on “{}”", keys.join("+"), cut(name, 80)),
+            // Focusing what is no field clicks it, and so does letting go of the button on it.
+            Do::Focus(_) => format!("Press “{}”", cut(name, 80)),
+            Do::Hold(k, _) | Do::Release(k, _) if k == "mouse" => format!("Press “{}”", cut(name, 80)),
+            _ => return (Verdict::NeedsTarget, None),
+        };
+        return ask(format!("{action} in {app}?\nThis may give the other assistant permission to act."));
+    }
+    if terminal && let Some(key) = one_key {
+        let enter = if lines { " and press Return" } else { "" };
+        return ask(format!(
+            "Type “{key}”{enter} in {app}?\nIt may give another tool permission. Read what {app} asks before you say yes."
+        ));
     }
     if returns && terminal || returns && l.on.is_some_and(|e| e.names().iter().any(|n| hit(&TERMINAL, n))) {
         let line = format!("{}{typed}", l.line);
         if hit(&SHELL, &line) {
             return (Verdict::Never("dangerous shell command"), None);
+        }
+        let times = typed.replace("\r\n", "\n").matches(['\n', '\r']).count();
+        if typed.trim().is_empty() && (times > 1 || line.trim().is_empty()) {
+            let times = if times > 1 { format!(" {times} times") } else { String::new() };
+            let what = match line.trim() {
+                "" => format!("Read what {app} asks before you say yes."),
+                line => cut(line, 300),
+            };
+            return ask(format!("Press Return{times} in {app}?\n{what}"));
         }
         return ask(format!("Run this in the terminal?\n{}", cut(&line, 300)));
     }
@@ -363,11 +462,7 @@ pub fn judge(c: &Cmd, l: &Look) -> (Verdict, Option<String>) {
     let drag = matches!(c.what, Do::Drag(..) | Do::Release(..));
     let Some(e) = l.on else {
         // Without a name, the task is all there is to go by.
-        return if presses && hit(&BAD_TASK, l.task) {
-            ask(format!("Go on with “{}”?", cut(&c.raw, 80)))
-        } else {
-            (Verdict::Run, None)
-        };
+        return if presses && hit(&BAD_TASK, l.task) { (Verdict::NeedsTarget, None) } else { (Verdict::Run, None) };
     };
     if types && e.is_field() {
         let free = e.kind() == "searchfield" || e.names().iter().any(|n| hit(&FREE, n));
@@ -400,12 +495,14 @@ pub fn judge(c: &Cmd, l: &Look) -> (Verdict, Option<String>) {
         e.names().iter().map(|n| category(n, out, amounts)).find(|c| !c.is_empty()).unwrap_or("")
     };
     let nameless = plain.on.is_some_and(|e| e.names().is_empty()) && (hit(&BAD_TASK, l.task) || risky(&e.dialog));
+    if nameless {
+        return (Verdict::NeedsTarget, None);
+    }
     if !cat.is_empty() && !soft(e, cat, l.task)
         || !opens && commits(e, drag)
         || confirms(e)
         || (kind == "button" || drawn.is_some())
             && (hit(&DELETES, e.name()) || e.names().iter().any(|n| hit(&BOOKS, n)))
-        || nameless
     {
         return ask(what());
     }
@@ -486,6 +583,49 @@ mod tests {
 
     fn el(role: &str, title: &str, dialog: &str) -> Option<El> {
         Some(El { role: role.into(), title: title.into(), dialog: dialog.into(), ..El::default() })
+    }
+
+    #[test]
+    fn approvals_identify_the_control_before_asking() {
+        let mut look = Look {
+            apps: vec!["Sample App".into()],
+            task: "delete the draft",
+            on: None,
+            list: None,
+            browser: false,
+            held: &[],
+            line: "",
+            fresh: "",
+            sent: &[],
+        };
+        let click =
+            Cmd { raw: "click 503 718".into(), what: Do::Click { x: 503, y: 718, button: "left".into(), count: 1 } };
+        assert_eq!(judge(&click, &look).0, Verdict::NeedsTarget);
+        let unnamed = El { role: "AXButton".into(), ..El::default() };
+        look.on = Some(&unnamed);
+        assert_eq!(judge(&click, &look).0, Verdict::NeedsTarget);
+        look.task = "find a note";
+        assert_eq!(judge(&click, &look).0, Verdict::Run);
+        look.apps = vec!["Terminal".into()];
+        for (text, enter) in [("y", ""), ("y\n", " and press Return")] {
+            let key = Cmd { raw: String::new(), what: Do::Type(None, text.into()) };
+            let (Verdict::Ask(said), _) = judge(&key, &look) else { panic!("asks first") };
+            assert!(said.starts_with(&format!("Type “y”{enter} in Terminal?")), "{said}");
+        }
+        for (text, times) in [("\n", ""), ("\n\n", " 2 times"), ("\r\r", " 2 times")] {
+            let key = Cmd { raw: String::new(), what: Do::Type(None, text.into()) };
+            let (Verdict::Ask(said), _) = judge(&key, &look) else { panic!("asks first") };
+            assert_eq!(said, format!("Press Return{times} in Terminal?\nRead what Terminal asks before you say yes."));
+        }
+        let allow = El { role: "AXButton".into(), title: "Allow access".into(), ..El::default() };
+        look.on = Some(&allow);
+        look.apps = vec!["Claude".into()];
+        assert_eq!(
+            judge(&click, &look).0,
+            Verdict::Ask(
+                "Press “Allow access” in Claude?\nThis may give the other assistant permission to act.".into()
+            )
+        );
     }
 
     #[test]

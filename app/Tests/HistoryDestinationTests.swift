@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Hansom
 
@@ -14,10 +14,10 @@ import Testing
     settings.pick(.other)
     try FileManager.default.createDirectory(at: usage.runs, withIntermediateDirectories: true)
     let id = UUID()
-    func turn(_ question: String, _ answer: String) throws -> Usage.Task {
+    func turn(_ question: String, _ answer: String, end: Usage.Task.End = .finished) throws -> Usage.Task {
         var record = Usage.Task(at: Date(), settings: settings)
         record.text = question
-        record.end = .finished
+        record.end = end
         record.session = id
         record.log = record.id.uuidString + ".jsonl"
         let message = String(decoding: try JSONSerialization.data(withJSONObject: [["role":"assistant", "parts":[["type":"text", "content":answer]]]]), as: UTF8.self)
@@ -67,6 +67,19 @@ import Testing
     #expect(oldTurn.destination == nil && !oldTurn.canRestore(at: first))
     #expect(worker.show(Session(tasks: [oldTurn], said: "A-only answer")))
     #expect(worker.phase == .answer("A-only answer") && !worker.goesOn)
+
+    let cells = "Name\tDate\r\n\te\u{301}  ", fence = "```tsv\n\(cells)\n```"
+    let saved = try turn("Copy the old spreadsheet", fence)
+    #expect(worker.show(Session(tasks: [saved])))
+    guard case .answer(let restored) = worker.phase else { Issue.record("Expected the saved answer"); return }
+    #expect(Answer.cells(restored)?.utf8.elementsEqual(cells.utf8) == true)
+
+    let refusal = "The editor showed “Not saved.”"
+    let failed = try turn("Change the contact", refusal, end: .problem)
+    let afterRefusal = try #require(worker.recent(1).first)
+    #expect(afterRefusal.tasks.last?.id == failed.id && !afterRefusal.turns(usage).isEmpty)
+    #expect(worker.show(afterRefusal) && worker.phase == .problem(refusal))
+    #expect(!worker.goesOn && worker.before.isEmpty && worker.last == nil)
 }
 
 @Test func recentHistoryReusesOnlyOnDeviceLegacyRecordsAndDistinguishesSignInChanges() throws {

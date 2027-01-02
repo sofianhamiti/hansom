@@ -9,7 +9,8 @@ import SwiftUI
 //   Hansom --mcp                see Agents.swift
 
 final class App: NSObject, NSApplicationDelegate {
-    let settings = Settings()
+    let settings: Settings
+    init(settings: Settings = Settings()) { self.settings = settings }
     lazy var setup = Setup(settings: settings)
     lazy var worker = Worker(setup: setup)
     let voice = Voice()
@@ -23,6 +24,10 @@ final class App: NSObject, NSApplicationDelegate {
     var shortcuts: [Int: Shortcut] = [:]
     /// Runs out when a shortcut is held long enough to be meant for speaking.
     var holding: Timer?, closes = false
+    /// Captured on Open key-down, including a lone modifier whose tap is
+    /// recognized on release. A later question needs a new press.
+    private var openQuestion: Int?
+    private var openDown = false
     /// The one that is held while it listens.
     var talking: Shortcut?
     /// The last app in front that is not Hansom.
@@ -140,7 +145,8 @@ final class App: NSObject, NSApplicationDelegate {
     private let guide = Guide()
 
     @objc func ask() {
-        if !setUpFirst() { bar.change() }
+        guard !setUpFirst() else { return }
+        if let question = worker.pendingQuestion { bar.review(question) } else { bar.change() }
     }
 
     /// Before the first start is over, its window comes instead of the bar. It is over once the user has come to "ready".
@@ -171,6 +177,7 @@ final class App: NSObject, NSApplicationDelegate {
             shortcutMonitors.forEach(NSEvent.removeMonitor)
             shortcutRefs.forEach { UnregisterEventHotKey($0) }
             (shortcutMonitors, shortcutRefs) = ([], [])
+            (openDown, openQuestion) = (false, nil)
             item.button?.toolTip = "Hansom" + (open.map { ": \($0.text)" } ?? "")
             guard !recording else { return }
             for (id, keys) in [(1, open), (2, talk == open || !state.0 ? nil : talk)] {
@@ -207,6 +214,7 @@ final class App: NSObject, NSApplicationDelegate {
                 pressed(keys)
             } else if own {  // up, also when the left one is still down
                 if alone { released(keys) }
+                else if keys == settings.shortcut { (openDown, openQuestion) = (false, nil) }
                 (down, alone) = (false, false)
             } else if alone, talking != keys {
                 alone = false
@@ -224,17 +232,34 @@ final class App: NSObject, NSApplicationDelegate {
     /// A tap opens the bar, or closes it when it was open. Holding listens until the keys are let go.
     func pressed(_ keys: Shortcut) {
         let opens = keys == settings.shortcut
+        if opens {
+            guard !openDown else { return }
+            openDown = true
+        }
+        if opens, let request = worker.pendingQuestion {
+            openQuestion = request
+            holding?.invalidate()
+            closes = bar.focusedQuestion == request
+            if !keys.isSingle, !closes { bar.review(request) }
+            return
+        }
         closes = opens && bar.isKeyWindow
         if opens, !closes, !keys.isSingle { ask() }
         guard keys == settings.talk, voice.model == .ready, !settings.settingUp else { return }
         holding = .scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
-            guard let self else { return }
+            guard let self, keys != settings.shortcut || worker.pendingQuestion == nil else { return }
             talking = keys
             bar.hold()
         }
     }
 
     func released(_ keys: Shortcut) {
+        if keys == settings.shortcut { openDown = false }
+        if keys == settings.shortcut, let request = openQuestion {
+            openQuestion = nil
+            if closes { bar.leaveReview(request) } else if keys.isSingle { bar.review(request) }
+            return
+        }
         if talking == keys {
             talking = nil
             return bar.release()

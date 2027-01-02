@@ -14,8 +14,8 @@ class Voice: ObservableObject {
     @Published var listening = false
     /// The microphone is really on, a moment later.
     @Published var hears = false
-    /// The words so far.
-    @Published var heard = ""
+    /// The microphone is off and its final words are being read.
+    @Published var transcribing = false
     /// Why it cannot listen, for the bar.
     @Published var problem: String?
     var fix: Worker.Fix?
@@ -29,12 +29,22 @@ class Voice: ObservableObject {
     private let home: URL
     private var folder: URL { home.appendingPathComponent("parakeet-tdt-0.6b-v3") }
 
-    private var engine: AVAudioEngine?
     private let starting = DispatchQueue(label: "microphone", qos: .userInteractive)
-    private var sound: Sound?
-    private var installing: Task<Void, Never>?, loop: Task<Void, Never>?
-    /// Only while it listens: it takes 0.2 s to load.
-    private var loaded: Task<AsrManager, Error>?
+    /// The startup queue owns the device, including its tap and teardown.
+    private var stopMicrophone: (() -> Void)?
+    private struct Recording {
+        let sound: Sound
+        let decode: ([Float]) async throws -> String
+
+        // Resample away from the main thread, including at the two-minute limit.
+        func text() async throws -> String {
+            guard let samples = try sound.samples() else { return "" }
+            try Task.checkCancellation()
+            return try await decode(samples)
+        }
+    }
+    private var recording: Recording?
+    private var installing: Task<Void, Never>?, finalDecode: Task<Void, Never>?
 
     init(home: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Hansom/Voice")) {
         self.home = home
@@ -86,44 +96,63 @@ class Voice: ObservableObject {
         case .notDetermined: return AVCaptureDevice.requestAccess(for: .audio) { _ in }  // macOS asks; the next time it listens
         default: return (fix, problem) = (.allow("Microphone"), "Hansom is not allowed to use the microphone.")
         }
-        let sound = Sound()
-        (self.sound, loaded, heard, listening) = (sound, load(), "", true)
+        let sound = Sound(), loaded = load()
+        record(sound) { samples in
+            let decoder = try await loaded.value
+            try Task.checkCancellation()
+            return try await Self.text(samples, decoder)
+        }
         // The microphone takes a moment to start, and the bar must not wait for it.
-        starting.async { [weak self] in
+        startMicrophone(for: sound) { [weak self] in
             let engine = AVAudioEngine()
-            var failed: String?
             if let device = Self.chosen { try? engine.inputNode.auAudioUnit.setDeviceID(device) }
             let format = engine.inputNode.outputFormat(forBus: 0)
-            if format.sampleRate > 0, format.channelCount > 0 {
-                engine.inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
-                    let loud = sound.add(buffer)
-                    DispatchQueue.main.async { if self?.engine === engine { self?.level.now = loud } }
+            guard format.sampleRate > 0, format.channelCount > 0 else { return nil }
+            engine.inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+                let loud = sound.add(buffer)
+                DispatchQueue.main.async {
+                    guard let self, self.recording?.sound === sound, !self.transcribing else { return }
+                    if !self.hears { self.hears = true }
+                    self.level.now = loud
+                    if sound.seconds >= 120 { self.full() }
                 }
-                do { try engine.start() } catch { failed = "The microphone did not start. Try again." }
-            } else { failed = "No microphone was found. Connect one, then try again." }
-            DispatchQueue.main.async {
-                guard let self, self.sound === sound, self.loop != nil, failed == nil else {  // it was called off meanwhile
-                    engine.stop()
-                    if let self, let failed, self.sound === sound {
-                        self.cancel()
-                        self.problem = failed
-                    }
-                    return
-                }
-                (self.engine, self.hears) = (engine, true)
+            }
+            return (engine.start, {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+            })
+        }
+        Task { @MainActor in
+            if case .failure = await loaded.result, recording?.sound === sound, !transcribing {
+                cancel()
+                (fix, problem) = (.page(.voice), "Voice input stopped working. In Settings, remove it and download it again.")
             }
         }
-        loop = Task { @MainActor [weak self] in
-            while !Task.isCancelled, let self, self.listening {
-                if let text = await self.read(sound), !Task.isCancelled { self.heard = text }
-                if case .failure = await self.loaded?.result, self.sound === sound {
-                    self.cancel()
-                    (self.fix, self.problem) = (.page(.voice), "Voice input stopped working. In Settings, remove it and download it again.")
-                }
-                if sound.seconds > 120 { self.full() }
-                try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    func startMicrophone(for sound: Sound, prepare: @escaping () -> (start: () throws -> Void, stop: () -> Void)?) {
+        starting.async { [self] in
+            guard !sound.isStopped else { return }
+            let failure: String
+            if let device = prepare() {
+                stopMicrophone = device.stop
+                // Release can arrive while the driver is finding or configuring the device.
+                guard !sound.isStopped else { return }
+                do { return try device.start() } catch { failure = "The microphone did not start. Try again." }
+            } else { failure = "No microphone was found. Connect one, then try again." }
+            DispatchQueue.main.async { [self] in
+                guard recording?.sound === sound, !transcribing else { return }
+                cancel()
+                problem = failure
             }
         }
+    }
+
+    /// Capture now. The decoder sees one complete recording when it ends.
+    func record(_ sound: Sound, decode: @escaping ([Float]) async throws -> String) {
+        recording = Recording(sound: sound, decode: decode)
+        (problem, fix) = (nil, nil)
+        listening = true
     }
 
     static var microphones: [AVCaptureDevice] { AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices }
@@ -139,33 +168,47 @@ class Voice: ObservableObject {
         return error == noErr && id != 0 ? id : nil
     }
 
-    /// The whole of it as text; nil when it was called off meanwhile.
-    @MainActor func finish() async -> String? {
-        guard let sound else { return nil }
+    /// Stop synchronously so a second release or Send can only update what the bar does with this result.
+    @MainActor func finish(_ done: @escaping @MainActor (String) async -> Void) {
+        guard let recording, !transcribing else { return }
+        transcribing = true
         quiet()
-        let text = await read(sound) ?? heard
-        guard self.sound === sound else { return nil }
-        cancel()
-        return text
+        finalDecode = Task { @MainActor in
+            guard self.recording?.sound === recording.sound else { return }
+            let text: String
+            do {
+                text = try await recording.text()
+            } catch {
+                guard self.recording?.sound === recording.sound else { return }
+                problem = "Hansom could not transcribe the recording. Try speaking again."
+                text = ""
+            }
+            guard self.recording?.sound === recording.sound else { return }
+            finalDecode = nil
+            cancel()
+            await done(text)
+        }
     }
 
     func cancel() {
+        finalDecode?.cancel()
+        finalDecode = nil
         quiet()
-        (sound, loaded, heard, listening) = (nil, nil, "", false)
+        recording = nil
+        transcribing = false
+        listening = false
     }
 
-    /// The microphone goes off at once.
     private func quiet() {
-        loop?.cancel()
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        (engine, loop, level.now) = (nil, nil, 0)
+        if let sound = recording?.sound {
+            sound.stop()
+            starting.async { [self] in
+                stopMicrophone?()
+                stopMicrophone = nil
+            }
+        }
+        level.now = 0
         if hears { hears = false }
-    }
-
-    @MainActor private func read(_ sound: Sound) async -> String? {
-        guard let m = try? await loaded?.value, let samples = sound.samples() else { return nil }
-        return try? await Self.text(samples, m)
     }
 
     static func text(_ samples: [Float], _ m: AsrManager) async throws -> String {
@@ -178,6 +221,10 @@ class Voice: ObservableObject {
         private let lock = NSLock()
         private var all: [Float] = [], rate = 48000.0
 
+        private var stopped = false
+        var isStopped: Bool { lock.withLock { stopped } }
+        func stop() { lock.withLock { stopped = true } }
+
         var seconds: Double { lock.withLock { Double(all.count) / rate } }
 
         /// Gives how loud it is, 0 to 1.
@@ -185,7 +232,9 @@ class Voice: ObservableObject {
             guard let from = b.floatChannelData?[0], b.frameLength > 0 else { return 0 }
             let new = Array(UnsafeBufferPointer(start: from, count: Int(b.frameLength)))
             lock.withLock {
-                all.append(contentsOf: new)
+                guard !stopped else { return }
+                let remaining = max(0, Int(b.format.sampleRate * 120) - all.count)
+                all.append(contentsOf: new.prefix(remaining))
                 rate = b.format.sampleRate
             }
             let power = new.reduce(0) { $0 + $1 * $1 } / Float(new.count)
@@ -193,10 +242,10 @@ class Voice: ObservableObject {
         }
 
         /// With a little silence after it: the last word needs that. Nil when it is too short for a word.
-        func samples() -> [Float]? {
+        func samples() throws -> [Float]? {
             let (now, hertz) = lock.withLock { (all, rate) }
             guard Double(now.count) > hertz * 0.3 else { return nil }
-            return (try? AudioConverter(sampleRate: 16000).resample(now, from: hertz)).map { $0 + [Float](repeating: 0, count: 8000) }
+            return try AudioConverter(sampleRate: 16000).resample(now, from: hertz) + [Float](repeating: 0, count: 8000)
         }
     }
 }

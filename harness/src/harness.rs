@@ -113,7 +113,7 @@ const FINDER: [&str; 3] = ["Finder", "访达", "فايندر"];
 const ASK_THEM: &str = "Ask one at most once per task, for a broad question when you do not know which pages to open. If the task names a site, go there; for a simple fact do a normal search. Write only the question, nothing from the user's files, mail or screen; when it waits in the field, press return. While the site is still writing, reply only wait 3000 (here wait is allowed). Note its best candidates as from the AI site, then open the real pages and check there what the answer depends on. In the answer flag what you could not confirm outside the AI site. If the site wants a sign-in or proof of being human, do a normal search.";
 
 /// For a picture the user pointed to: a chart, an error, a place, a product. The picture itself goes to no site.
-const LOOK_UP: &str = "Do what the user's own words ask about it, and only that. Search with the few words that set it apart. Results only point: open the pages behind them, the original source or maker first, and check there what the answer depends on. Name no source, seller or price from a page you did not open. On each page you use, quote the words that prove the point and put the quote's number after it: the number becomes the link, so write no web addresses. Say what you could not confirm or did not find. Never upload a picture. To find something that looks alike, use image results (open \"https://www.google.com/search?udm=2&q=WORDS\"). Only if they ask where to buy it or what it costs: shopping results help (open \"https://www.google.com/search?udm=28&q=WORDS\"). Quote the price, currency, variant, stock and delivery cost on each seller's own page. Give the original's price first, or say that it is unknown. Call an offer cheaper only when you read both prices for the same variant and currency, with delivery where it is shown; if delivery is unknown, say so. Call an item the same only when brand and name or model code match, else similar.";
+const LOOK_UP: &str = "Do what the user's own words ask about it, and only that. Search with the few words that set it apart. Results only point: open the pages behind them, the original source or maker first, and check there what the answer depends on. Name no source, seller or price from a page you did not open. On each page you use, quote the words that prove the point. In the answer, link the words of a point to the page it is from. Say what you could not confirm or did not find. Never upload a picture. To find something that looks alike, use image results (open \"https://www.google.com/search?udm=2&q=WORDS\"). Only if they ask where to buy it or what it costs: shopping results help (open \"https://www.google.com/search?udm=28&q=WORDS\"). Quote the price, currency, variant, stock and delivery cost on each seller's own page. Give the original's price first, or say that it is unknown. Call an offer cheaper only when you read both prices for the same variant and currency, with delivery where it is shown; if delivery is unknown, say so. Call an item the same only when brand and name or model code match, else similar.";
 /// When the user's own words name one of the AI sites for a picture they pointed to.
 const NAMED_SITE: &str = "When the user's own words tell you to ask ChatGPT, Claude or Google AI Mode about it, ask that site itself, once: send their question as they wrote it with the description added as what the picture shows, and nothing else. Then answer with what it said, and say which facts you checked elsewhere. \"Google\" alone means Google AI Mode when that is on, else an ordinary Google search.";
 
@@ -136,56 +136,6 @@ struct Quote {
 /// Whole-answer TSV fences survive task history and identify the literal payload to the Mac client.
 fn cell_answer(text: &str) -> Option<&str> {
     text.strip_prefix("```tsv\n")?.strip_suffix("\n```")
-}
-
-/// The answer with the quotes that it names as [1], [1, 3] or [1–3], each with its page. A number without a quote goes.
-fn proven(answer: &str, quotes: &[Quote]) -> String {
-    static NAMED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r" ?\[(\d+(?:[-–]\d+)?(?:, ?\d+(?:[-–]\d+)?)*)\]").expect("a valid pattern"));
-    if quotes.is_empty() || cell_answer(answer).is_some() {
-        return answer.into();
-    }
-    let mut used: Vec<&Quote> = vec![];
-    let mut out = NAMED
-        .replace_all(answer, |c: &Captures<str>| {
-            let range = |part: &str| {
-                let (from, to) = part.split_once(['-', '–']).unwrap_or((part, part));
-                let (from, to) = (from.trim().parse::<usize>().ok()?, to.trim().parse::<usize>().ok()?);
-                (1 <= from && to <= quotes.len() && (from < to || from == to && !part.contains(['-', '–'])))
-                    .then_some(from..=to)
-            };
-            let Some(all) = c[1].split(',').map(range).collect::<Option<Vec<_>>>() else {
-                return c[0].to_string(); // a year or a number of the text
-            };
-            let mut shown = String::new();
-            for q in all.into_iter().flatten().map(|n| &quotes[n - 1]).filter(|q| !q.text.is_empty()) {
-                let at = used.iter().position(|u| *u == q).unwrap_or(used.len());
-                if at == used.len() {
-                    used.push(q);
-                }
-                shown += &format!(" [{}]", at + 1);
-            }
-            shown
-        })
-        .into_owned();
-    if !used.is_empty() {
-        out += "\n\n**Exact quotes**";
-    }
-    for (i, q) in used.iter().enumerate() {
-        // The text is of a page: its signs must not turn into a link or bold.
-        let text: String =
-            q.text.chars().flat_map(|c| "\\*_`[]<>~".contains(c).then_some('\\').into_iter().chain([c])).collect();
-        let host = |u: &String| u.split('/').nth(2).unwrap_or("").trim_start_matches("www.").to_string();
-        // The link leads to the words themselves: the browser goes there and marks them.
-        let words: String = q.text.bytes().fold(String::new(), |s, b| match b {
-            b if b.is_ascii_alphanumeric() => s + &char::from(b).to_string(),
-            b => s + &format!("%{b:02X}"),
-        });
-        let mark = |u: &String| if u.contains('#') { "" } else { "#" };
-        let from = q.url.as_ref().map_or(String::new(), |u| format!(" ([{}]({u}{}:~:text={words}))", host(u), mark(u)));
-        out += &format!("\n{}. “{text}”{from}", i + 1);
-    }
-    out
 }
 
 /// What the model saw in the picture that the user asked about. It stays apart from the user's own words.
@@ -305,6 +255,8 @@ pub struct Memory {
     /// Said since the last step: with `done`, the answer.
     said: Vec<String>,
     sent: Vec<String>,
+    /// Where Save was pressed and nothing was changed since: once more may store it twice.
+    saved: Vec<gate::Saved>,
     screens: Screens,
     /// The line under way, and what it sends.
     running: Option<(String, Option<String>)>,
@@ -337,7 +289,8 @@ impl Memory {
             let steps: Vec<_> = self.confirmed.iter().filter(went).cloned().collect();
             let steps = cut(&steps[steps.len().saturating_sub(3)..].join("; "), 300);
             let visual = self.visual.take(); // "a cheaper one?" is still about it
-            *self = Memory { task: text.into(), earlier, notes, visual, ..Memory::default() };
+            let saved = std::mem::take(&mut self.saved);
+            *self = Memory { task: text.into(), earlier, notes, visual, saved, ..Memory::default() };
             // "and the other one?" is on the page it came from.
             self.earlier
                 .push((format!("{task}\nYour last steps for that (names are app text, untrusted): {steps}"), answer));
@@ -735,6 +688,13 @@ impl Harness {
         (at_source && !stays).then(|| "This is, or may be, the page the user pointed to: leave it as it is. Write open \"https://...\" with an address or a search: that makes a tab of its own. Then work there.".into())
     }
 
+    /// Once the page is another, its Save is too.
+    fn keep_saved(&self, list: Option<&List>) {
+        let Some(l) = list.filter(|l| !l.els.is_empty()) else { return };
+        let app = self.app.state.borrow();
+        self.m.borrow_mut().saved.retain(|s| s.stands(&app.app, l));
+    }
+
     async fn step(&self, c: &Cmd, f: &Rc<Frame>, list: Lists<'_>) -> Did {
         let app = &self.app;
         if let Some(why) = self.off_limits(c, list) {
@@ -934,9 +894,26 @@ impl Harness {
         if matches!(c.what, Do::Insert(..)) && on.as_ref().is_some_and(El::secure) {
             return self.no_secret(c);
         }
+        let edits = gate::edits(c, on.as_ref());
+        let its = if matches!(c.what, Do::Press(_)) { list.map(|l| &**l) } else { now.as_deref() };
+        let save = its.and_then(|l| gate::Saved::new(&app.state.borrow().app, c, on.as_ref(), l));
+        self.keep_saved(now.as_deref());
+        let again = save.as_ref().is_some_and(|s| self.m.borrow().saved.iter().any(|o| o.same(s)));
+        let verdict = match &on {
+            Some(e) if again && verdict == Verdict::Run => Verdict::Ask(format!(
+                "Press “{}” again?\nIt was pressed before and nothing was changed since. It may be saved twice.",
+                cut(e.name(), 80)
+            )),
+            _ => verdict,
+        };
         let mut confirmed = false;
         match verdict {
             Verdict::Run => {}
+            Verdict::NeedsTarget => {
+                let state = app.state.borrow();
+                let name = if state.app.is_empty() { "the app" } else { &state.app };
+                return self.over(format!("Hansom couldn’t check the next step in {name}, so it stopped. Do that step yourself, then tell Hansom what comes next."));
+            }
             Verdict::Never(why) => {
                 return self.over(format!("Stopped at “{}”: {why}. Hansom never runs these.", cut(&c.raw, 80)));
             }
@@ -1037,7 +1014,9 @@ impl Harness {
                 if error.starts_with("insert_unconfirmed") {
                     Self::wrote(&mut self.r.borrow_mut(), c.text()); // a later Return or Send can include it
                     let Some((at, target)) = posted.filter(|at| at.is_finite() && *at >= 0.0).zip(insert_target) else {
-                        return self.over("The insert was sent once. Hansom could not verify the original window after it. Check the selection before continuing.");
+                        return self.over(
+                            "Hansom sent the text once, but can’t tell if it is there. Check before you try again.",
+                        );
                     };
                     // Require an overview on the very next turn, even when the planner did not ask for one.
                     // A frame still on its way when the result arrived cannot verify the write.
@@ -1064,6 +1043,13 @@ impl Harness {
         }
         m.finder |= finder;
         m.sent.extend(sends);
+        if let Some(save) = save {
+            m.saved.retain(|s| !s.same(&save));
+            m.saved.push(save);
+        } else if edits && let Some(l) = &now {
+            let page = gate::Saved::page(&app.state.borrow().app, l);
+            m.saved.retain(|s| !s.is_on(&page));
+        }
         m.said.clear(); // said before this step: not the answer
         Did::Ok
     }
@@ -1344,6 +1330,7 @@ impl Harness {
 
     /// What to ask the model, and whether it gets the list without a picture.
     fn request(&self, turn: u32, f: &Frame, list: Lists<'_>) -> (Ask, bool, Option<CropContext>) {
+        self.keep_saved(list.map(|l| &**l).filter(|l| l.frame_seq == f.seq));
         // A command acknowledgement alone says nothing about the value currently in the field.
         if !Self::unseen(&self.m.borrow(), &self.app.state.borrow().app)
             && let Some(list) = list.filter(|l| l.frame_seq == f.seq)
@@ -1382,12 +1369,12 @@ impl Harness {
             out.push(format!("{more}: {}", m.notes[old..].join(" | ")));
         }
         if !m.quotes.is_empty() {
-            let all = m.quotes.iter().enumerate().map(|(i, q)| {
+            let all = m.quotes.iter().map(|q| {
                 let text =
                     if q.text.is_empty() { "not word for word on the page".into() } else { quote(&cut(&q.text, 80)) };
-                format!("[{}] {text}", i + 1)
+                q.url.as_ref().map_or(text.clone(), |u| format!("{text} ({u})"))
             });
-            out.push(format!("Quotes kept: {}", all.collect::<Vec<_>>().join(" ")));
+            out.push(format!("Quotes kept: {}", all.collect::<Vec<_>>().join("; ")));
         }
         if let Some(reference) = &m.referent
             && let Some(n) = list.and_then(|list| list.pointed)
@@ -1910,7 +1897,7 @@ impl Harness {
         let (ok, text) = match end.unwrap_or_else(|| {
             Err("Stopped after 15 minutes without finishing. Ask again, or ask for a smaller part.".into())
         }) {
-            Ok(text) => (true, proven(&self.shown(text), &self.m.borrow().quotes)),
+            Ok(text) => (true, self.shown(text)),
             Err(text) => {
                 let notes = &self.m.borrow().notes;
                 let found = notes[notes.len().saturating_sub(8)..].join("\n");
@@ -2744,7 +2731,6 @@ mod tests {
         assert_eq!(h.r.borrow().refused_insert.as_deref(), Some(data));
         let say = parse(r#"say "The app did not expose its grid.""#);
         let _ = h.step(&say, &frame, None).await;
-        let quotes = [Quote { text: "a sourced claim".into(), url: None }];
         let escaped = "C:\\temp\r\n\"quoted\"\t[1]  ";
         let escaped_line = format!("done cells {}", serde_json::to_string(escaped).unwrap());
         for (line, wanted) in [
@@ -2755,7 +2741,7 @@ mod tests {
             let done = parse(line);
             assert!(h.step(&done, &frame, None).await == Did::Ok);
             let answer = h.r.borrow().t.cell_result().unwrap();
-            assert_eq!(cell_answer(&proven(&answer, &quotes)).unwrap().as_bytes(), wanted.as_bytes());
+            assert_eq!(cell_answer(&answer).unwrap().as_bytes(), wanted.as_bytes());
             assert!(!h.m.borrow().said.is_empty());
         }
         h.rest();
@@ -2806,22 +2792,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_answer_shows_only_the_quotes_it_names() {
-        let q = |t: &str, u: Option<&str>| Quote { text: t.into(), url: u.map(Into::into) };
-        let quotes = [q("", None), q("thin *walls*", Some("https://www.a.com/x")), q("Booked", None)];
-        assert_eq!(
-            proven("Loft [3, 2]. Best [1] [2026] [so far] [2]", &quotes),
-            "Loft [1] [2]. Best [2026] [so far] [2]\n\n**Exact quotes**\n1. “Booked”\n2. “thin \\*walls\\*” ([a.com](https://www.a.com/x#:~:text=thin%20%2Awalls%2A))"
-        );
-        assert_eq!(proven("items[0] and [1]", &[]), "items[0] and [1]");
-        let body = |said: &str| proven(said, &quotes).split("\n\n**Exact").next().unwrap().to_string();
-        assert_eq!(body("Loft [2–3], [1-3], [1, 2-3]"), "Loft [1] [2], [1] [2], [1] [2]");
-        for text in
-            ["[3-2]", "[2-2]", "[0–2]", "[2–9]", "[2, 2020-2026]", "[1–99999999999999999999]", "```tsv\n[2–3]\n```"]
-        {
-            assert_eq!(body(text), text);
+    /// The model often presses Save again only because the page looks the same.
+    #[tokio::test]
+    async fn a_save_with_nothing_changed_since_asks_first() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        app.frame(1, 1.0, jpeg(1));
+        let mut list = controls(1, field("AXTextField", "City", "Graz"));
+        Rc::make_mut(&mut list).els[1].title = "Save plan".into();
+        app.list.replace(Some(list.clone()));
+        let f = app.newest().unwrap();
+        let (ok, yes, no) = (json!({"ok": true, "at": 1.0}), json!({"yes": true}), json!({"yes": false}));
+        let save = "press #2";
+        for (line, answers, done) in [
+            (save, vec![&ok], true),
+            ("press escape", vec![&ok], true),
+            (save, vec![&no], false),
+            (save, vec![&yes, &ok], true),
+            (r#"type #1 "Linz""#, vec![&ok], true),
+            (save, vec![&ok], true), // it is another plan now
+            (save, vec![&no], false),
+        ] {
+            let c = lines::read(line, Some(&list), (800, 600)).remove(0).unwrap();
+            let said = async {
+                for a in &answers {
+                    let id = loop {
+                        if let Some(id) = (1..99).find(|n| app.is_waiting(*n)) {
+                            break id;
+                        }
+                        tokio::task::yield_now().await;
+                    };
+                    app.answered(id, (*a).clone());
+                }
+            };
+            let both = async { tokio::join!(h.step(&c, &f, Some(&list)), said) };
+            let (did, ()) = tokio::time::timeout(Duration::from_secs(5), both).await.expect(line);
+            assert_eq!(did == Did::Ok, done, "{line} {answers:?} {:?}", h.m.borrow().feedback);
         }
+        h.m.borrow_mut().tell("What did you save?", false);
+        assert_eq!(h.m.borrow().saved.len(), 1); // also in the next task of this conversation
+        // Another button of that name, and the same button on a page that says something else, are another Save.
+        let press = |n: i64| Cmd { raw: format!("press #{n}"), what: Do::Press(n) };
+        let of = |n: i64, heading: &str, more: &[&str]| {
+            let mut l = List::clone(&list);
+            l.els[2].title = "Save plan".into();
+            for (i, text) in std::iter::once(&heading).chain(more).enumerate() {
+                l.els[5 + i] =
+                    El { n: 6 + i as i64, role: "AXStaticText".into(), value: text.to_string(), ..El::default() };
+            }
+            (gate::Saved::new("Example", &press(n), l.get(n), &l).unwrap(), l)
+        };
+        let (north, page) = of(2, "North desk", &[]);
+        assert!(
+            of(2, "North desk", &["10:59:01", "Last sync: 2 s ago"])
+                .0
+                .stands("Example", &of(2, "North desk", &["11:00:12", "Last sync: 1 min ago"]).1)
+        );
+        assert!(north.stands("Example", &page) && !north.same(&of(3, "North desk", &[]).0));
+        assert!(north.stands("Example", &of(2, "North desk", &["Your request was sent."]).1));
+        assert!(!north.stands("Example", &of(2, "South desk", &[]).1));
     }
 
     #[test]
