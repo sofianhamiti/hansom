@@ -55,7 +55,6 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
             ("5-question", .asking("Delete what is selected?\ncherry.txt")), ("6-answer", .answer(answer)),
             ("5d-question-focused", .asking("Delete what is selected?\ncherry.txt")),
             ("7-long-answer", .answer(research)), ("6d-folded", .answer(answer)), ("6e-side-folded", .answer(answer)), ("2b-side", .working), ("3b-side", .paused(goesOn: nil)), ("6c-answer-wrong", .answer(answer)),
-            ("8a-submitted-contact", .submitted(#"Pressed "Save" on "Contacts" with Name = Ana, City = Graz."# + "\nHansom can’t tell if it was saved. Check the app before you save again.")),
             ("8-problem", .problem("Hansom is not allowed to do this yet. Finish the setup in Settings, then ask again.", fix: .allow("Accessibility"))), ("9-stopped", .stopped), ("1h-recent", .idle), ("1i-list", .idle), ("1j-list-delete", .idle),
             ("5b-long-question", .asking("Send this message to Ann?\n" + research)), ("5c-question-typed", .asking("Delete what is selected?\ncherry.txt")),
             ("1c-typed", .idle), ("1g-update", .idle), ("1d-long-text", .idle), ("1e-12-lines", .idle), ("1f-no-microphone", .idle), ("6b-answer-typed", .answer(answer)),
@@ -70,7 +69,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
                 worker.phase = .working
                 worker.harness.got(["type": "end", "ok": true, "text": answer, "used": used])
             }
-            if case .answer(let text, _) = phase {
+            if case .answer(let text) = phase {
                 worker.phase = .working
                 (worker.started, worker.record) = (Date() - 190, Usage.Task(at: Date() - 190, settings: worker.setup.settings))
                 worker.harness.got(["type": "end", "ok": true, "text": text, "used": used])

@@ -5,11 +5,10 @@ import SwiftUI
 struct Usage {
     struct Task: Codable, Identifiable, Equatable {
         enum End: String, Codable {
-            case finished = "Finished", submitted = "Submitted", problem = "Problem", stopped = "Stopped"
+            case finished = "Finished", problem = "Problem", stopped = "Stopped"
             init(_ phase: Worker.Phase) {
                 switch phase {
                 case .answer: self = .finished
-                case .submitted: self = .submitted
                 case .problem: self = .problem
                 default: self = .stopped
                 }
@@ -19,7 +18,6 @@ struct Usage {
         var provider: String, model: String
         var destination: String?
         var text = "", log: String?
-        var hadCells: Bool?  // presence only, so a reopened receipt can explain missing paste data
         /// In, out, and of those in: from the cache and into it.
         var tokens = [0, 0, 0, 0], steps = 0, errors = 0, repeats = 0, sites: [String] = []
         /// In dollars, by the public prices of the day.

@@ -71,19 +71,8 @@ import Testing
     let cells = "Name\tDate\r\n\te\u{301}  ", fence = "```tsv\n\(cells)\n```"
     let saved = try turn("Copy the old spreadsheet", fence)
     #expect(worker.show(Session(tasks: [saved])))
-    guard case .answer(let restored, _) = worker.phase else { Issue.record("Expected the saved answer"); return }
+    guard case .answer(let restored) = worker.phase else { Issue.record("Expected the saved answer"); return }
     #expect(Answer.cells(restored)?.utf8.elementsEqual(cells.utf8) == true)
-
-    let receipt = "The desktop received Save. The saved result is unverified."
-    let submitted = try turn("Create the contact", receipt, end: .submitted)
-    settings.otherAddress = b
-    let session = try #require(usage.sessions(1).first)
-    #expect(session.tasks.last?.end == .submitted && !session.turns(usage).contains { $0.task.id == submitted.id })
-    _ = NSApplication.shared
-    let bar = HiddenBar(worker: worker, voice: FakeVoice(home: folder), settings: { _ in })
-    bar.open(session)
-    #expect(worker.phase == .submitted(receipt) && bar.model.text.isEmpty)
-    #expect(worker.before.isEmpty && !worker.goesOn && worker.last == nil)
 
     let refusal = "The editor showed “Not saved.”"
     let failed = try turn("Change the contact", refusal, end: .problem)

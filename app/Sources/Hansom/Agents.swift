@@ -183,23 +183,12 @@ final class Agents {
             case .working: return Agents.said("Still working: \(worker.doing). Call wait.", false)
             case .paused: return Agents.said("Paused: the user is using the Mac. Call wait.", false)
             case .asking(let words): return Agents.said("It asks the user: \(words). Call wait.", false)
-            case .answer(let text, let cells):
-                return taskResult(text, false, cells, tool)
-            case .submitted(let text, let cells):
-                var result = taskResult(text, false, cells, tool)
-                result["structuredContent"] = ["outcome": "submitted"]
-                return result
-            case .problem(let text, _, let cells):
-                return taskResult(text, true, cells, tool)
+            case .answer(let text):
+                guard tool == "do_task" || tool == "wait", let cells = Answer.cells(text) else { return Agents.said(text, false) }
+                return Agents.said("Manual paste required. Copy the following cells and paste them into the selected range.", false, cells: cells)
+            case .problem(let text, _): return Agents.said(text, true)
             case .stopped: return Agents.said("Stopped, by the user or by you.", false)
             }
-        }
-
-        private func taskResult(_ text: String, _ bad: Bool, _ cells: String?, _ tool: String) -> [String: Any] {
-            let paste = "Manual paste required. Copy the following cells and paste them into the selected range."
-            if let cells { return Agents.said(text + "\n\n" + paste, bad, cells: cells) }
-            if tool == "wait" || tool == "do_task", !bad, let cells = Answer.cells(text) { return Agents.said(paste, false, cells: cells) }
-            return Agents.said(text, bad)
         }
     }
 

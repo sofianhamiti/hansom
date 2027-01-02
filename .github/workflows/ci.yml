@@ -49,7 +49,7 @@ jobs:
         shell: bash
         run: |
           test -x "$HANSOM_HARNESS"
-          tests=(anAssistantReceivesManualPasteStatusAndExactCellData anAssistantWaitsWhileTheUserCorrectsItsTask aSpokenYesAnswersNoQuestion theHarnessReceivesTheTimeOfApproval anUnrelatedAssistantWaitsForAFollowUpDraft aYesIsForTheAppItWasAskedFor)
+          tests=(anAssistantReceivesManualPasteStatusAndExactCellData anAssistantWaitsWhileTheUserCorrectsItsTask aSpokenYesAnswersNoQuestion anUnrelatedAssistantWaitsForAFollowUpDraft aYesIsForTheAppItWasAskedFor)
           swift test --skip-build --filter "$(IFS='|'; echo "${tests[*]}")" 2>&1 | tee "$RUNNER_TEMP/harness-tests.log"
           for name in "${tests[@]}"; do
             grep -qF "Test $name() passed" "$RUNNER_TEMP/harness-tests.log" || { echo "::error::$name did not run"; exit 1; }

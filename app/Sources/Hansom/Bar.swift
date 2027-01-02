@@ -553,8 +553,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     var cells: String? {
         switch worker.phase {
-        case .answer(let text, let cells): cells ?? Answer.cells(text)
-        case .submitted(_, let cells), .problem(_, _, let cells): cells
+        case .answer(let text): Answer.cells(text)
         default: nil
         }
     }
@@ -738,7 +737,7 @@ class Bar: NSPanel, NSWindowDelegate {
         if model.held { letUp() }
         if voice.listening { finishRecording() }
         switch worker.phase {
-        case .answer, .submitted: sent = ""
+        case .answer: sent = ""
         default: if worker.began { sent = "" }
         }
         if worker.agent == nil, model.words.isEmpty { model.text = sent }
@@ -1334,7 +1333,7 @@ struct BarView: View {
     /// The first line of the answer.
     private var line: String {
         let all: String = switch worker.phase {
-        case .answer(let text, _), .submitted(let text, _), .problem(let text, _, _): text
+        case .answer(let text), .problem(let text, _): text
         default: "Task stopped."
         }
         return Answer.plain(all).split(separator: "\n").first.map(String.init) ?? ""
@@ -1476,11 +1475,11 @@ struct BarView: View {
     /// A part of the screen, and once something is typed, more of it by voice.
     @ViewBuilder private var tools: some View {
         if !voice.listening {
-            if isPaused, !worker.pointing.active {  // else it is under More
+            if !worker.pointing.active {
                 Button(action: bar.armPoint) {
                     HStack(spacing: 4) {
                         Image(systemName: "scope").font(.system(size: 15, weight: .semibold))
-                        if !model.side { Text("Point").font(.system(size: 13, weight: .medium)) }
+                        if !model.side, isPaused || !typed { Text("Point").font(.system(size: 13, weight: .medium)) }  // the words need the room
                     }.foregroundStyle(Color.hint).frame(minWidth: 30).frame(height: Self.tall).contentShape(Rectangle())
                 }.buttonStyle(.plain).help("Point at part of the screen").accessibilityLabel("Point at part of the screen")
                     .accessibilityHint("Draw a rectangle around what you want to ask about or find.")
@@ -1503,8 +1502,6 @@ struct BarView: View {
     private var more: some View {
         let guides = worker.setup.settings.guides, connection = worker.setup.settings.guideConnection
         return Menu {
-            Button("Ask About Part of the Screen…", action: bar.armPoint)
-            Divider()
             if finished {
                 Button("New Task", action: bar.new)
                 if worker.earlier != nil, !answered { Button("Last Answer", action: worker.showLast) }
@@ -1604,7 +1601,7 @@ struct BarView: View {
     /// There is something to read before the next words.
     private var replies: Bool {
         switch worker.phase {
-        case .answer, .submitted, .problem, .stopped: true
+        case .answer, .problem, .stopped: true
         default: false
         }
     }
@@ -1666,7 +1663,7 @@ struct BarView: View {
             if worker.startsFreshFromHistory { return "New task. This answer stays on your Mac." }
             return worker.goesOn ? "Ask a follow-up" : "What should I do on your Mac?"
         case .problem: return "Ask again, or something else"
-        case .submitted, .stopped: return "What next?"
+        case .stopped: return "What next?"
         default: return "Add an instruction"
         }
     }
@@ -1687,15 +1684,8 @@ struct BarView: View {
                     }
                 }
             }
-        case .answer(let text, _):
-            answer(text)
-        case .submitted(let text, let cells):
-            row(text) { if cells != nil { copyCells } }
-        case .problem(let text, let fix, let cells):
-            row(text) {
-                if cells != nil { copyCells }
-                solve(fix)
-            }
+        case .answer(let text): answer(text)
+        case .problem(let text, let fix): row(text) { solve(fix) }
         }
     }
 

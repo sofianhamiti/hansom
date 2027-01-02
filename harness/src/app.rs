@@ -71,10 +71,6 @@ pub struct App {
     pub changed_at: Cell<f64>,
     last_id: Cell<u64>,
     last_run: Cell<u64>,
-    #[cfg(test)]
-    pub sent_run: RefCell<Option<Value>>,
-    #[cfg(test)]
-    pub capture_requested: tokio::sync::Notify,
     /// Since when a question is open, and how long the earlier ones of this task were.
     asking: Cell<Option<Instant>>,
     asked: Cell<Duration>,
@@ -98,10 +94,6 @@ impl App {
             changed_at: Cell::new(0.0),
             last_id: Cell::new(0),
             last_run: Cell::new(0),
-            #[cfg(test)]
-            sent_run: RefCell::default(),
-            #[cfg(test)]
-            capture_requested: tokio::sync::Notify::new(),
             asking: Cell::default(),
             asked: Cell::default(),
             log: RefCell::default(),
@@ -111,10 +103,6 @@ impl App {
     }
 
     pub fn send(&self, v: Value) {
-        #[cfg(test)]
-        if v["type"] == "capture" {
-            self.capture_requested.notify_one();
-        }
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{v}").and_then(|()| out.flush()); // without the app there is nobody to tell
     }
@@ -141,9 +129,7 @@ impl App {
         let mut list = self.list.borrow_mut();
         if !m.unchanged {
             *list = Some(Rc::new(m.list()));
-        } else if let Some(l) =
-            list.as_mut().filter(|l| l.window_token == m.window_token && l.table == m.table && (l.w, l.h) == m.frame)
-        {
+        } else if let Some(l) = list.as_mut().filter(|l| l.table == m.table && (l.w, l.h) == m.frame) {
             let l = Rc::make_mut(l);
             l.pointed = m.pointed;
             l.frame_seq = l.frame_seq.max(m.frame_seq);
@@ -228,10 +214,6 @@ impl App {
 
     /// Ask the person, and wait until they answer: that time is not the task's.
     pub async fn ask(&self, question: &str) -> bool {
-        self.decision(question).await.is_some_and(|v| v["yes"] == true)
-    }
-
-    pub async fn decision(&self, question: &str) -> Option<Value> {
         let id = self.next_id();
         self.log("asked", json!({"question": question}));
         let began = Instant::now();
@@ -239,7 +221,7 @@ impl App {
         let got = self.request(id, None, json!({"type": "ask", "id": id, "question": question})).await;
         self.asking.set(None);
         self.asked.set(self.asked.get() + began.elapsed());
-        got
+        got.is_some_and(|v| v["yes"] == true)
     }
 
     /// Do one step: when it was posted and the app that came forward, or why it failed.
@@ -251,7 +233,6 @@ impl App {
         list: Option<&List>,
         at: Option<(i64, i64)>,
         confirmed: bool,
-        window_token: Option<u64>,
     ) -> Result<(f64, Option<String>), (String, Option<f64>)> {
         let id = self.next_id();
         self.last_run.set(id);
@@ -285,9 +266,6 @@ impl App {
         {
             (m["x"], m["y"]) = (x.into(), y.into());
         }
-        if let Some(token) = window_token {
-            m["window_token"] = json!(token);
-        }
         (m["type"], m["id"], m["frame_seq"], m["confirmed"]) =
             ("run".into(), id.into(), f.seq.into(), confirmed.into());
         if let Some(l) = list {
@@ -308,8 +286,6 @@ impl App {
         }
         // macOS may ask the user before it opens a folder.
         let most = if matches!(c.what, Do::Open(_)) { 80 } else { 30 };
-        #[cfg(test)]
-        self.sent_run.replace(Some(m.clone()));
         let r = self.request(id, Some(most), m).await.ok_or_else(|| ("no answer from the app".to_string(), None))?;
         if r["ok"] == true {
             Ok((r["at"].as_f64().unwrap_or(0.0), r["app"].as_str().map(Into::into)))
@@ -457,7 +433,7 @@ impl App {
             "end" | "stopped" => {
                 root = true;
                 let unanswered = kept(&log.context.take());
-                let more = json!({"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "Hansom", "gen_ai.conversation.id": log.first, "hansom.outcome": v["outcome"],
+                let more = json!({"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "Hansom", "gen_ai.conversation.id": log.first,
                     "gen_ai.usage.input_tokens": log.tokens[0], "gen_ai.usage.output_tokens": log.tokens[1],
                     "gen_ai.input.messages": said("user", &kept(&log.asked)), "gen_ai.output.messages": said("assistant", &v["text"]), "hansom.unanswered": unanswered});
                 ("invoke_agent Hansom".into(), more)
@@ -466,7 +442,7 @@ impl App {
         };
         // Stopped by the user, or it ended with a problem; else what a step or reply said.
         let failed = match (root, &error) {
-            (true, _) if v["ok"] == true || v["outcome"] == "submitted" => None,
+            (true, _) if v["ok"] == true => None,
             (true, _) => Some(v["text"].as_str().unwrap_or("stopped by the user").to_string()),
             (_, Value::Null) => None,
             (_, e) => Some(e.as_str().map_or_else(|| e.to_string(), String::from)),

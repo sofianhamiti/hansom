@@ -156,52 +156,6 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         #expect(Answer.plain(rich) == "Report\nSource (https://example.org)")
     }
 
-    @Test func completedReceiptWithExplicitCellsKeepsBoth() throws {
-        let desk = Desk(), board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let text = "Report ready.", cells = "A\t_e\u{301}_\r\n\r\n  "
-        desk.worker.phase = .working
-        desk.worker.harness.got(["type": "end", "ok": true, "text": text, "cells": cells])
-        #expect(desk.worker.phase == .answer(text, cells: cells))
-        let output = try #require(App.terminalOutput(desk.worker.phase))
-        #expect(output.code == 0 && output.lines == ["cells-base64: " + Data(cells.utf8).base64EncodedString(), "answer: " + text])
-        desk.end("Later problem", ok: false)
-        desk.worker.showLast()
-        desk.bar.copyCells(to: board)
-        #expect(desk.worker.phase == .answer(text, cells: cells))
-        #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
-        desk.end("Another answer")
-        #expect(desk.bar.cells == nil)
-    }
-
-    @Test(arguments: [false, true]) func partialResultKeepsItsReceiptAndExactCells(submitted: Bool) throws {
-        let desk = Desk(), board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        desk.end("Previous answer")
-        desk.worker.phase = .working
-        let receipt = "South save unverified.", cells = "\t_e\u{301}_\r\n\r\n  "
-        var event: [String: Any] = ["type": "end", "ok": false, "text": receipt, "cells": cells]
-        if submitted { event["outcome"] = "submitted" }
-        desk.worker.harness.got(event)
-        let phase = desk.worker.phase
-        switch phase {
-        case .submitted(let text, _): #expect(submitted && text == receipt)
-        case .problem(let text, _, _): #expect(!submitted && text == receipt)
-        default: Issue.record("Expected the terminal receipt")
-        }
-        #expect(Usage.Task.End(phase) == (submitted ? .submitted : .problem))
-        desk.bar.copyCells(to: board)
-        #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
-        let output = try #require(App.terminalOutput(phase)), lines = output.lines
-        #expect(output.code == (submitted ? 2 : 1))
-        #expect(lines.count == 2 && lines.last == (submitted ? "submitted: " : "problem: ") + receipt)
-        let prefix = "cells-base64: ", encoded = try #require(lines.first)
-        #expect(encoded.hasPrefix(prefix) && Data(base64Encoded: String(encoded.dropFirst(prefix.count))) == Data(cells.utf8))
-        #expect(App.terminalOutput(.problem(receipt))?.lines == ["problem: South save unverified."])
-        desk.worker.showLast()
-        #expect(desk.bar.cells == nil && desk.worker.phase == .answer("Previous answer"))
-    }
-
     @Test func anAnswerCanBeSeenAgain() async throws {
         for way in Way.allCases where way != .elsewhere {
             let desk = Desk()
@@ -1153,53 +1107,4 @@ extension BarTests {
             }
         }
     }
-}
-
-@MainActor @Test(arguments: [Usage.Task.End.finished, .problem, .submitted])
-func mixedReceiptHistoryKeepsCellsOnlyInMemory(end: Usage.Task.End) throws {
-    func phase(_ text: String, cells: String? = nil) -> Worker.Phase {
-        switch end {
-        case .finished: .answer(text, cells: cells)
-        case .submitted: .submitted(text, cells: cells)
-        default: .problem(text, cells: cells)
-        }
-    }
-    let desk = Desk(), worker = desk.worker, logs = worker.harness.logs, usage = Usage(logs)
-    defer { try? FileManager.default.removeItem(at: logs) }
-    try FileManager.default.createDirectory(at: usage.runs, withIntermediateDirectories: true)
-    let receipt = "Pressed Save for SecretValue. Storage is unverified."
-    let saved = "Pressed Save for [typed 11 chars]. Storage is unverified."
-    let cells = "\tSecretValue\r\n\r\ne\u{301}  ", log = "receipt.jsonl"
-    let message = String(decoding: try JSONSerialization.data(withJSONObject: [["role": "assistant", "parts": [["type": "text", "content": saved]]]]), as: UTF8.self)
-    let span: [String: Any] = ["name": "invoke_agent Hansom", "attributes": [["key": "gen_ai.output.messages", "value": ["stringValue": message]]]]
-    try JSONSerialization.data(withJSONObject: ["resourceSpans": [["scopeSpans": [["spans": [span]]]]]]).write(to: usage.runs.appendingPathComponent(log))
-
-    worker.phase = .working
-    worker.record = Usage.Task(at: Date(), settings: worker.setup.settings)
-    var event: [String: Any] = ["type": "end", "ok": end == .finished, "text": receipt, "cells": cells,
-                                "used": ["text": "Save and return cells", "tokens": [1, 1, 0, 0], "log": log] as [String: Any]]
-    if end == .submitted { event["outcome"] = "submitted" }
-    worker.harness.got(event)
-    desk.bar.leaveForGood()
-    desk.end("Different task")
-    let session = try #require(worker.recent(1).first)
-    #expect(session.tasks.last?.hadCells == true && session.tasks.last?.end == end)
-    desk.bar.open(session)
-    #expect(worker.phase == phase(saved, cells: cells))
-    let board = NSPasteboard.withUniqueName()
-    defer { board.releaseGlobally() }
-    desk.bar.copyCells(to: board)
-    #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
-
-    let reopened = Worker(setup: worker.setup, harness: Harness(logs: logs))
-    #expect(reopened.show(try #require(reopened.recent(1).first)))
-    let afterRestart = saved + "\n\nThe cells were not saved in history."
-    #expect(reopened.phase == phase(afterRestart))
-    #expect(reopened.goesOn == (end == .finished))
-    #expect(reopened.before == (end == .finished ? [["Save and return cells", saved]] : []))
-    for file in [usage.file, usage.runs.appendingPathComponent(log)] {
-        #expect(!(try String(contentsOf: file, encoding: .utf8)).contains("SecretValue"))
-    }
-    #expect(try worker.delete(session.removal))
-    #expect(worker.recent(1).isEmpty && !worker.show(session))
 }

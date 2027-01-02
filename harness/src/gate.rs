@@ -46,6 +46,8 @@ res! {
     BUY_LABEL = r"(?i)^(?:cumpără|köp nu|купити|קנייה)$";
     /// With such a button around, Return is not for the one that deletes.
     KEEPS = r"(?i)^\s*(?:save|update|add|create|done|ok)\b";
+    /// A button that stores what a form holds.
+    SAVES = r"(?i)^\s*(?:save|update|create|enregistrer|guardar|salvar|salva|speichern|opslaan|zapisz|保存|儲存)\b";
     /// A button that settles something, whatever it is about.
     CONFIRMS = r"(?i)\bconfirm\b|^(?:confirmer|confirmar|conferma|bestätigen|确认|確認(?:する)?)$";
     /// The same on a button; "Complete guide" is a link to read.
@@ -191,6 +193,23 @@ fn commits(e: &El, drag: bool) -> bool {
             && !e.dialog.is_empty()
             && risky(&e.dialog)
             && (hit(&YES, e.name()) || foreign && !hit(&NO, e.name()))
+}
+
+/// Presses a button that stores what a form holds.
+pub fn saves(c: &Cmd, on: Option<&El>) -> bool {
+    matches!(c.what, Do::Press(_) | Do::Click { .. })
+        && on.is_some_and(|e| e.kind() == "button" && hit(&SAVES, e.name()))
+}
+
+/// Changes what a form holds. Opening a menu does not, picking from it does.
+pub fn edits(c: &Cmd, on: Option<&El>) -> bool {
+    let picks = ["option", "menuitem", "checkbox", "radiobutton", "incrementor", "slider"];
+    match &c.what {
+        Do::Type(..) | Do::Insert(..) | Do::Drag(..) => true,
+        Do::Press(_) | Do::Click { .. } => on.is_some_and(|e| picks.contains(&e.kind().as_str())),
+        Do::Keys(k) => !k.iter().any(|k| ["cmd", "escape", "return", "tab"].contains(&k.as_str())),
+        _ => false,
+    }
 }
 
 /// A terminal, or an app or a task with another AI agent in it.

@@ -97,43 +97,9 @@ extension BarTests {
         let blocks = await client.blocks("wait")
         #expect(blocks.count == 2 && blocks.first == "Manual paste required. Copy the following cells and paste them into the selected range.")
         #expect(blocks.last?.utf8.elementsEqual(cells.utf8) == true)
-        let receipt = "South save unverified."
-        for status in [nil, "submitted"] {
-            desk.worker.phase = .working
-            var event: [String: Any] = ["type": "end", "ok": false, "text": receipt, "cells": cells]
-            if let status { event["outcome"] = status }
-            desk.worker.harness.got(event)
-            let mixed = await client.result("wait")
-            #expect(mixed.outcome == status && mixed.bad == (status == nil))
-            #expect(mixed.blocks.count == 2 && mixed.blocks.first?.hasPrefix(receipt) == true)
-            #expect(mixed.blocks.last?.utf8.elementsEqual(cells.utf8) == true)
-        }
-        desk.worker.phase = .working
-        desk.worker.harness.got(["type": "end", "ok": true, "text": "Report ready.", "cells": cells])
-        let completed = await client.result("wait")
-        #expect(!completed.bad && completed.outcome == nil && completed.blocks.first?.hasPrefix("Report ready.") == true)
-        #expect(completed.blocks.count == 2 && completed.blocks.last?.utf8.elementsEqual(cells.utf8) == true)
         desk.worker.phase = .working
         desk.worker.harness.got(["type": "end", "ok": true, "text": "**Finished.**"])
         #expect(await client.blocks("wait") == ["**Finished.**"])
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_HARNESS"] != nil))
-    func theHarnessReceivesTheTimeOfApproval() async throws {
-        let desk = try Desk(), worker = desk.worker
-        defer { desk.quit() }
-        var at: Double?
-        worker.harness.trace = { line in
-            guard line.hasPrefix("> "), let message = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(2).utf8)) as? [String: Any],
-                  message["type"] as? String == "answer", message["yes"] as? Bool == true else { return }
-            at = message["at"] as? Double
-        }
-        worker.phase = .asking("Submit again?")
-        let request = try #require(worker.pendingQuestion), down = now() - 1, approved = now()
-        worker.answer(true, for: request, beganAt: down)
-        let returned = now()
-        try await desk.until("the approval reached the harness") { at != nil }
-        #expect(try (approved...returned).contains(#require(at)))
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["HANSOM_HARNESS"] != nil))

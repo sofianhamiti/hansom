@@ -4,7 +4,6 @@
 mod app;
 mod bedrock;
 mod codex;
-mod form;
 mod gate;
 mod harness;
 mod lines;

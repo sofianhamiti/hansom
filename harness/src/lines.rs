@@ -35,13 +35,6 @@ pub enum Do {
     /// Words of the page, kept as proof.
     Quote(String),
     Done(String),
-    /// A separate answer requested alongside an action.
-    Result(String),
-    /// The visible reason the submitted editor refused a requested action.
-    Blocked {
-        text: String,
-        finish: bool,
-    },
     /// A literal answer for Copy Answer. Without text, reuse the last unsupported insert.
     Cells(Option<String>),
     /// Keeps the text of the page that a step just opened, for the next question.
@@ -74,8 +67,6 @@ impl Cmd {
                 | Do::Quote(_)
                 | Do::Read
                 | Do::Done(_)
-                | Do::Result(_)
-                | Do::Blocked { .. }
                 | Do::Cells(_)
         )
     }
@@ -258,13 +249,6 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
         return vec![cmd(Do::Type(Some(n), text))];
     }
     let what = match verb.as_str() {
-        "done" if rest.starts_with("result ") || rest.starts_with("blocked ") => {
-            let (kind, value) = rest.split_once(' ').unwrap();
-            let Ok(text) = serde_json::from_str::<String>(value) else {
-                return bad("done result or done blocked needs a JSON-quoted string");
-            };
-            if kind == "result" { Do::Result(text) } else { Do::Blocked { text, finish: true } }
-        }
         "done" if rest == "cells" => Do::Cells(None),
         "done" if rest.starts_with("cells ") => {
             let Ok(text) = serde_json::from_str::<String>(&rest["cells ".len()..]) else {
@@ -272,7 +256,7 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
             };
             Do::Cells(Some(text))
         }
-        "type" | "say" | "done" | "note" | "quote" | "blocked" | "open" => {
+        "type" | "say" | "done" | "note" | "quote" | "open" => {
             let quoted = rest.starts_with(['"', '\'']);
             if !quoted && prose {
                 return vec![]; // "Type the query into..."
@@ -289,7 +273,6 @@ pub fn read(line: &str, list: Option<&List>, size: (i64, i64)) -> Vec<Result<Cmd
                 "say" => Do::Say(t),
                 "note" => Do::Note(t),
                 "quote" => Do::Quote(t),
-                "blocked" => Do::Blocked { text: t, finish: false },
                 "done" => Do::Done(t),
                 _ => {
                     let t = t.trim().to_string();

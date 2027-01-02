@@ -426,19 +426,6 @@ final class App: NSObject, NSApplicationDelegate {
 
     // MARK: HANSOM_ASK
 
-    static func terminalOutput(_ phase: Worker.Phase) -> (lines: [String], code: Int32)? {
-        let line: String, cells: String?, code: Int32
-        switch phase {
-        case .answer(let text, let payload): (line, cells, code) = ("answer: " + text, payload, 0)
-        case .stopped: return (["stopped"], 1)
-        case .submitted(let text, let payload): (line, cells, code) = ("submitted: " + text, payload, 2)
-        case .problem(let text, _, let payload): (line, cells, code) = ("problem: " + text, payload, 1)
-        default: return nil
-        }
-        let payload = cells.map { "cells-base64: " + Data($0.utf8).base64EncodedString() }
-        return ([payload, line].compactMap { $0 }, code)
-    }
-
     func runTest(_ task: String) {
         func say(_ line: String) {
             print(line)
@@ -455,10 +442,11 @@ final class App: NSObject, NSApplicationDelegate {
             case .paused(let goesOn):
                 if goesOn == nil || goesOn == 3 { say("paused: " + (goesOn == nil ? "waits for Continue" : "goes on by itself")) }
                 if ProcessInfo.processInfo.environment["HANSOM_CONTINUE"] != nil { return }
-            case .answer, .submitted, .problem, .stopped:
-                guard let output = Self.terminalOutput(phase) else { return }
-                output.lines.forEach(say)
-                self?.exitCode = output.code
+            case .answer(let text):
+                say("answer: \(text)")
+                self?.exitCode = 0
+            case .problem(let text, _): say("problem: \(text)")
+            case .stopped: say("stopped")
             }
             NSApp.terminate(nil)
         }.store(in: &watching)
