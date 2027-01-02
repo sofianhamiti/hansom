@@ -527,24 +527,29 @@ final class Worker: ObservableObject {
             return true
         }
         let usage = Usage(harness.logs)
-        if let latest = old.tasks.last, latest.end == .submitted || latest.end == .problem && latest.hadCells == true {
-            guard var receipt = usage.answer(latest) else { return false }
-            let cells = receiptCells.first { $0.task == latest.id }?.cells
-            if latest.hadCells == true && cells == nil { receipt += "\n\nThe cells were not saved in history." }
+        func restored(_ text: String, for task: Usage.Task) -> (text: String, cells: String?) {
+            let cells = receiptCells.first { $0.task == task.id }?.cells
+            let missing = task.hadCells == true && cells == nil
+            return (missing ? text + "\n\nThe cells were not saved in history." : text, cells)
+        }
+        if let latest = old.tasks.last, latest.end == .submitted || latest.end == .problem {
+            guard let saved = usage.answer(latest) else { return false }
+            let (receipt, cells) = restored(saved, for: latest)
             // A receipt can be read again; its original request should not be submitted again.
             (known, before, restoredDestination, agent, wants, session, last, task) = (false, [], nil, nil, nil, old.id, nil, latest)
             phase = latest.end == .submitted ? .submitted(receipt, cells: cells) : .problem(receipt, cells: cells)
             return true
         }
         let turns = old.turns(usage)
-        guard let (took, answer) = turns.last else { return false }
-        (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1, nil), took)  // the harness has another one
+        guard let (took, saved) = turns.last else { return false }
+        let (answer, cells) = restored(saved, for: took)
+        (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1, cells), took)  // the harness has another one
         let current = Usage.Task(at: Date(), settings: setup.settings)
         restoredDestination = current.destination
         let tail = old.tasks.reversed().prefix { $0.canRestore(at: current) }
         let reusable = Set(tail.map(\.id))
         before = turns.filter { reusable.contains($0.task.id) }.map { [$0.task.text, $0.answer] }
-        phase = .answer(answer)
+        phase = .answer(answer, cells: cells)
         return true
     }
 
@@ -624,7 +629,7 @@ final class Worker: ObservableObject {
         rest()
         // Only tasks with a log enter disk history; their cells never do.
         switch p {
-        case .submitted(_, let cells?), .problem(_, _, let cells?):
+        case .answer(_, let cells?), .submitted(_, let cells?), .problem(_, _, let cells?):
             if agent == nil, let kept = record, spent["log"] is String {
                 record?.hadCells = true
                 receiptCells.append((kept.session ?? kept.id, kept.id, cells))

@@ -24,7 +24,7 @@
 
 Hansom tracks a Save when it can read the whole form, the fields contain short, labeled text or choices, and the page buttons are an English Save and an optional Cancel. A password field, an open dialog or another button such as Delete puts a page outside this check.
 
-During one task, Hansom skips another Save with the same values on the same record. Changed values can be submitted after your approval when Hansom can identify the browser window and form. If a page leaves you unsure whether it saved, check the app first. You can ask Hansom to try again. In the open conversation, repeating the most recent matching submission requires confirmation. Starting a new conversation or reopening one clears that check. The tests could count server writes. Hansom could see only the page and its messages.
+During one task, Hansom skips another Save with the same values on the same record. Changed values can be submitted after your approval when Hansom can identify the browser window and form. If a page leaves you unsure whether it saved, check the app first. You can ask Hansom to try again. Hansom asks before repeating a matching submission from any earlier task in the open conversation. Starting a new conversation or reopening one clears that check. The tests could count server writes. Hansom could see only the page and its messages.
 
 For a Save combined with another request, the receipt can include a visible lookup, a result shown by another app, or exact cells. A calculation the model does mentally can be omitted. Hansom tells you if it leaves out part of the answer.
 

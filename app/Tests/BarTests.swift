@@ -531,12 +531,9 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         try await desk.settle(until: { !desk.voice.listening && desk.bar.input == "Find red" })
         #expect(desk.editor == nil)
         desk.press(7, [], "x")
-        try await desk.settle(0.6)  // AppKit still hasn't attached the field.
-        desk.press(11, [], "b")
-        desk.bar.delaysEditor = false
-        desk.bar.typeHere()
-        try await desk.settle(until: { desk.bar.input == "Find redxb" })
-        #expect(desk.editor?.string == "Find redxb" && desk.bar.input == "Find redxb")
+        // No further key or focus call is needed for the pending edit to become visible.
+        try await desk.settle(until: { desk.bar.input == "Find redx" })
+        #expect(desk.bar.input == "Find redx")
         #expect(desk.voice.decodes == 1 && desk.worker.phase == .idle)
     }
 
@@ -1010,7 +1007,15 @@ extension BarTests {
     }
 }
 
-@MainActor @Test(arguments: [false, true]) func mixedReceiptHistoryKeepsCellsOnlyInMemory(submitted: Bool) throws {
+@MainActor @Test(arguments: [Usage.Task.End.finished, .problem, .submitted])
+func mixedReceiptHistoryKeepsCellsOnlyInMemory(end: Usage.Task.End) throws {
+    func phase(_ text: String, cells: String? = nil) -> Worker.Phase {
+        switch end {
+        case .finished: .answer(text, cells: cells)
+        case .submitted: .submitted(text, cells: cells)
+        default: .problem(text, cells: cells)
+        }
+    }
     let desk = Desk(), worker = desk.worker, logs = worker.harness.logs, usage = Usage(logs)
     defer { try? FileManager.default.removeItem(at: logs) }
     try FileManager.default.createDirectory(at: usage.runs, withIntermediateDirectories: true)
@@ -1023,15 +1028,16 @@ extension BarTests {
 
     worker.phase = .working
     worker.record = Usage.Task(at: Date(), settings: worker.setup.settings)
-    var event: [String: Any] = ["type": "end", "ok": false, "text": receipt, "cells": cells,
+    var event: [String: Any] = ["type": "end", "ok": end == .finished, "text": receipt, "cells": cells,
                                 "used": ["text": "Save and return cells", "tokens": [1, 1, 0, 0], "log": log] as [String: Any]]
-    if submitted { event["outcome"] = "submitted" }
+    if end == .submitted { event["outcome"] = "submitted" }
     worker.harness.got(event)
     desk.bar.leaveForGood()
+    desk.end("Different task")
     let session = try #require(worker.recent(1).first)
-    #expect(session.tasks.last?.hadCells == true && session.tasks.last?.end == (submitted ? .submitted : .problem))
+    #expect(session.tasks.last?.hadCells == true && session.tasks.last?.end == end)
     desk.bar.open(session)
-    #expect(worker.phase == (submitted ? .submitted(saved, cells: cells) : .problem(saved, cells: cells)))
+    #expect(worker.phase == phase(saved, cells: cells))
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     desk.bar.copyCells(to: board)
@@ -1040,8 +1046,9 @@ extension BarTests {
     let reopened = Worker(setup: worker.setup, harness: Harness(logs: logs))
     #expect(reopened.show(try #require(reopened.recent(1).first)))
     let afterRestart = saved + "\n\nThe cells were not saved in history."
-    #expect(reopened.phase == (submitted ? .submitted(afterRestart) : .problem(afterRestart)))
-    #expect(!reopened.goesOn && reopened.before.isEmpty)
+    #expect(reopened.phase == phase(afterRestart))
+    #expect(reopened.goesOn == (end == .finished))
+    #expect(reopened.before == (end == .finished ? [["Save and return cells", saved]] : []))
     for file in [usage.file, usage.runs.appendingPathComponent(log)] {
         #expect(!(try String(contentsOf: file, encoding: .utf8)).contains("SecretValue"))
     }

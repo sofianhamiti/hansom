@@ -269,7 +269,8 @@ pub(super) struct Delivery {
     pub submission: Submission,
     pub linked_editor: Option<String>,
     pub notes: Vec<String>,
-    pub blocked: bool,
+    /// An unresolved refusal verified on this editor and its source frame.
+    pub blocked_reason: Option<(String, i64)>,
     pub observation: Option<String>,
 }
 

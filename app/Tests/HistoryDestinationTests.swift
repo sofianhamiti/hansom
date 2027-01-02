@@ -84,6 +84,13 @@ import Testing
     bar.open(session)
     #expect(worker.phase == .submitted(receipt) && bar.model.text.isEmpty)
     #expect(worker.before.isEmpty && !worker.goesOn && worker.last == nil)
+
+    let refusal = "The editor showed “Not saved.”"
+    let failed = try turn("Change the contact", refusal, end: .problem)
+    let afterRefusal = try #require(worker.recent(1).first)
+    #expect(afterRefusal.tasks.last?.id == failed.id && !afterRefusal.turns(usage).isEmpty)
+    #expect(worker.show(afterRefusal) && worker.phase == .problem(refusal))
+    #expect(!worker.goesOn && worker.before.isEmpty && worker.last == nil)
 }
 
 @Test func recentHistoryReusesOnlyOnDeviceLegacyRecordsAndDistinguishesSignInChanges() throws {

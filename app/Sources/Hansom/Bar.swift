@@ -783,7 +783,10 @@ class Bar: NSPanel, NSWindowDelegate {
                 try? await Task.sleep(for: .milliseconds(10))
             }
             guard turn == voiceTurn else { return }
-            replayEdits()
+            if waitingForEditor {
+                typeHere()
+                keepEdits()  // If the field is still unavailable, keep the edits in the visible draft.
+            }
             if model.redirect?.words != nil { count() }
         }
     }
@@ -1284,7 +1287,7 @@ struct BarView: View {
                             icon("scope", "Pick on Screen", bar.armPoint)
                                 .accessibilityHint("Draw a rectangle around what you want to ask about or find.")
                         }
-                        if voice.listening { icon("mic", "Stop Listening") { bar.heard(start: false) }.disabled(voice.transcribing) } else if !search, voice.model == .ready { icon("mic", "Speak", bar.listen) } else if !worker.pointing.active, worker.phase == .idle, !sends {
+                        if voice.listening { icon("mic.circle.fill", "Stop Listening", color: Color(nsColor: Face.amberColor)) { bar.heard(start: false) }.disabled(voice.transcribing) } else if !search, voice.model == .ready { icon("mic", "Speak", bar.listen) } else if !worker.pointing.active, worker.phase == .idle, !sends {
                             icon("mic", "Set Up Voice…") { bar.settings(.voice) }
                         }
                         if worker.pointing.item != nil {
@@ -1612,9 +1615,9 @@ struct BarView: View {
         }.padding(.leading, sign == nil && !replies ? indent : 0)
     }
 
-    private func icon(_ sign: String, _ name: String, _ action: @escaping () -> Void) -> some View {
+    private func icon(_ sign: String, _ name: String, color: Color = .hint, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: sign).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.hint).frame(width: 24, height: 24).contentShape(Rectangle())
+            Image(systemName: sign).font(.system(size: 12, weight: .semibold)).foregroundStyle(color).frame(width: 24, height: 24).contentShape(Rectangle())
         }.buttonStyle(.plain).help(name).accessibilityLabel(name)
     }
 }
