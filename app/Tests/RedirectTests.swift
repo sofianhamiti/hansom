@@ -67,14 +67,14 @@ extension BarTests {
 
     /// A click in another app is no answer, and no reason to take the question away.
     @Test func aQuestionWaitsWhileTheUserIsInAnotherApp() throws {
-        let run = Steering(.asking("Send this email?")), finder = try #require(NSRunningApplication.finder)
-        run.worker.app = finder
+        let run = Steering(.asking("Send this email?")), its = NSRunningApplication.current
+        run.worker.app = its
         run.worker.overBar = { false }
         let click = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left))
         click.setIntegerValueField(.eventTargetUnixProcessID, value: 1)
         run.worker.input.told(.clicked, click)
         #expect(run.worker.phase == .asking("Send this email?"))
-        click.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(finder.processIdentifier))
+        click.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(its.processIdentifier))
         run.worker.input.told(.clicked, click)
         #expect(run.worker.phase == .paused(goesOn: nil))  // what it is about may be another thing now
     }

@@ -59,7 +59,6 @@ class Bar: NSPanel, NSWindowDelegate {
     private(set) var leftAt = Date.distantPast
     /// What was asked last, until it is answered.
     private var sent = ""
-    private var clicks: Any?
     private let picker = PointPicker()
     /// Opens the window with what every task took, at that one.
     var usage: (Usage.Task?) -> Void = { _ in }
@@ -122,7 +121,7 @@ class Bar: NSPanel, NSWindowDelegate {
         }.store(in: &watching)
         worker.$doing.sink { [model] _ in model.doingAt = Date() }.store(in: &watching)
         // A click in another app; the keyboard may be there already.
-        clicks = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.fold() }
+        _ = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.fold() }
         voice.full = { [weak self] in self?.finishRecording() }
         worker.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.changed() }.store(in: &watching)
         voice.objectWillChange.merge(with: model.objectWillChange).receive(on: DispatchQueue.main)
@@ -1217,9 +1216,12 @@ struct BarView: View {
     /// As wide as the composer of a task. Stop is as far from the edge of the screen in both, and Speak from Stop: they stay where they are when that opens.
     private static let task = 480.0
     private var edge: Double { model.side ? 10 : 6 }
-    private var gap: Double { model.side ? 4 : 8 }
+    private var gap: Double { model.side ? 4 : 6 }
 
-    private var speaks: Bool { voice.model == .ready && worker.host == nil }
+    private var speaks: Bool { worker.host == nil }
+    /// In a task it takes the room that the small x leaves of Stop.
+    private var doneWidth: CGFloat { isPaused ? 86 + cornerWidth - Self.tall : 86 }
+    private var cornerWidth: CGFloat { model.side ? 58 : 86 }
 
     /// The words are the way to the field. Dragged, they move the bar as the rest of it does.
     private func entry(size: Double, lines: Int) -> some View {
@@ -1255,55 +1257,49 @@ struct BarView: View {
     }
 
     private func speak(wide: Bool) -> some View {
-        Button(action: bar.listen) { compact && !wide ? voiceLabel(nil, "Speak", width: 54) : voiceLabel("mic.fill", wide ? "Speak" : nil) }.buttonStyle(.plain)
-            .help(worker.setup.settings.talk.map { "Speak, or hold \($0.text)" } ?? "Speak").accessibilityLabel("Speak")
-            .accessibilityHint(worker.busy ? "Pauses the task and starts the microphone." : "Starts the microphone.")
-    }
-
-    /// Where Speak is once there is a speech model. What was typed stays.
-    private var setUpVoice: some View {
-        Button { bar.settings(.voice) } label: {
-            let narrow = model.side && isPaused
-            voiceLabel(narrow ? nil : "mic.fill", "Set Up Voice", width: narrow ? 92 : 110)
-        }.buttonStyle(.plain).help("Download voice input to speak to Hansom").accessibilityLabel("Set up voice")
+        let ready = voice.model == .ready
+        return Button { ready ? bar.listen() : bar.settings(.voice) } label: {
+            if compact, !wide { pill(nil, "Speak", width: 54) } else { pill("mic.fill", wide ? "Speak" : nil) }
+        }.buttonStyle(.plain)
+            .help(!ready ? "Set up voice, to speak instead of typing" : worker.setup.settings.talk.map { "Speak, or hold \($0.text)" } ?? "Speak").accessibilityLabel("Speak")
+            .accessibilityHint(!ready ? "Opens the voice settings." : worker.busy ? "Pauses the task and starts the microphone." : "Starts the microphone.")
     }
 
     /// Where Speak was. It ends the recording, and the words are there to read and edit before they are sent.
     @ViewBuilder private var finish: some View {
         if voice.transcribing {
-            ProgressView().controlSize(.small).frame(width: 86, height: Self.tall).background(Capsule().fill(.primary.opacity(0.1)))
+            ProgressView().controlSize(.small).frame(width: doneWidth, height: Self.tall).background(Capsule().fill(.primary.opacity(0.1)))
                 .accessibilityElement(children: .ignore).accessibilityLabel("Transcribing")
         } else {
-            Button(action: bar.finishRecording) { voiceLabel(nil, "Done", dark: true) }.buttonStyle(.plain)
+            Button(action: bar.finishRecording) { pill(nil, "Done", dark: true, width: doneWidth) }.buttonStyle(.plain)
                 .help("Stop listening and show the text").accessibilityLabel("Done speaking").accessibilityHint("Stops the microphone. You can edit the text before you send it.")
         }
     }
 
-    /// Both are as wide, so the second click is where the first was.
-    private func voiceLabel(_ sign: String?, _ text: String?, dark: Bool = false, width: Double? = nil) -> some View {
+    /// Every button of the bar: one height, one width with a word and one without, grey, or dark when it is what to do next.
+    private func pill(_ sign: String?, _ text: String?, dark: Bool = false, width: CGFloat? = nil) -> some View {
         HStack(spacing: 5) {
-            if let sign { Image(systemName: sign).font(.system(size: 14, weight: .semibold)) }
+            if let sign { Image(systemName: sign).font(.system(size: 13, weight: .semibold)) }
             if let text { Text(text).font(.system(size: 13, weight: .medium)) }
-        }.foregroundStyle(dark ? Color.grey(1, dark: 0.11) : .primary)
-            .frame(width: width ?? (text != nil ? 86 : 30), height: Self.tall)
+        }.lineLimit(1).fixedSize().foregroundStyle(dark ? Color.grey(1, dark: 0.11) : .primary).padding(.horizontal, text == nil || width != nil ? 0 : 8)
+            .frame(width: width).frame(minWidth: width ?? (text == nil ? Self.tall : 86)).frame(height: Self.tall)
             .background(Capsule().fill(dark ? Color.grey(0.11, dark: 1) : .primary.opacity(0.1))).contentShape(Rectangle())
     }
 
-    private static let tall = 30.0
+    private static let tall: CGFloat = 30
 
     /// The worker takes the click on it while the task works, so it must know where it is.
     private var stop: some View {
         Button(action: worker.stop) {
-            Text(bar.stopKeyHint ? "Stop  Esc" : "Stop").font(.system(size: 13, weight: .medium)).lineLimit(1)
-                .frame(width: model.side ? 58 : 78, height: Self.tall).background(Capsule().fill(.primary.opacity(0.1))).contentShape(Rectangle())
+            pill(nil, bar.stopKeyHint ? "Stop  Esc" : "Stop", width: cornerWidth)
         }.buttonStyle(.plain).help(worker.host == nil ? "Stop the task" : "End the session").accessibilityLabel(worker.host == nil ? "Stop task" : "End assistant session")
             .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("taskDock")) }) { bar.stopInDock = $0 }
     }
 
     /// Dark only when Return does it.
     private func resume(wide: Bool) -> some View {
-        Button(action: bar.continueTask) { Text(bar.pauseKeyHints ? "Resume  ↩" : "Resume").frame(maxWidth: wide ? .infinity : nil) }
-            .buttonStyle(Filled(quiet: !bar.pauseKeyHints, wide: wide)).disabled(worker.correctionProblem != nil)
+        Button(action: bar.continueTask) { pill(nil, bar.pauseKeyHints ? "Resume  ↩" : "Resume", dark: bar.pauseKeyHints, width: wide ? 116 : nil) }
+            .buttonStyle(.plain).disabled(worker.correctionProblem != nil)
             .accessibilityLabel("Resume task")
     }
 
@@ -1313,12 +1309,12 @@ struct BarView: View {
     @ViewBuilder private var folded: some View {
         let face = Face(mood: .waiting, size: 22)  // a glad one jumps, out of the pill
         if model.side {
-            upright(71) {
+            VStack(spacing: 0) {
                 Button(action: bar.open) { face.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).contentShape(Rectangle()) }.buttonStyle(.plain).help(line).accessibilityLabel(line)
                 icon("xmark", "Close", bar.leaveForGood)
-            }
+            }.padding(.top, 11).padding(.bottom, 8).frame(width: 44, height: 71)
         } else {
-            small {
+            HStack(spacing: 8) {
                 Button(action: bar.open) {
                     HStack(spacing: 8) {
                         face
@@ -1326,7 +1322,7 @@ struct BarView: View {
                     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 icon("xmark", "Close", bar.leaveForGood)
-            }
+            }.padding(.leading, 12).padding(.trailing, 4).frame(width: 430, height: 32)
         }
     }
 
@@ -1339,21 +1335,12 @@ struct BarView: View {
         return Answer.plain(all).split(separator: "\n").first.map(String.init) ?? ""
     }
 
-    /// The pill of an answer at the side.
-    private func upright(_ height: Double, @ViewBuilder _ parts: () -> some View) -> some View {
-        VStack(spacing: 0, content: parts).padding(.top, 11).padding(.bottom, 8).frame(width: 44, height: height)
-    }
-
-    private func small(@ViewBuilder _ parts: () -> some View) -> some View {
-        HStack(spacing: 8, content: parts).padding(.leading, 12).padding(.trailing, 4).frame(width: 430, height: 32)
-    }
-
     // MARK: the composer
 
     /// A new task, a change and a follow-up are typed and said in the same place.
     private var full: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if replies && !worker.pointing.active {  // read first, then the field to answer in
+            if finished && !worker.pointing.active {  // read first, then the field to answer in
                 // Between the face and the x, or under them; one view, so an answer that was scrolled stays where it is.
                 VStack(alignment: .leading, spacing: 10) { block; turnedOff }.frame(maxWidth: .infinity, alignment: .leading)
                     .padding(model.side ? EdgeInsets(top: 34, leading: 0, bottom: 0, trailing: 0) : EdgeInsets(top: 0, leading: indent, bottom: 0, trailing: 28))
@@ -1371,7 +1358,7 @@ struct BarView: View {
             }
             if isPaused, let notice { Text(notice).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true).padding(.leading, 6) }
             if !worker.pointing.choosing, (!decides || worker.pointing.item != nil), !worker.pointing.armed || worker.pointing.preparing {
-                composer.padding(.leading, replies ? indent : 0)
+                composer.padding(.leading, finished ? indent : 0)
             }
             if worker.canChooseGuides, !worker.pointing.active, !worker.setup.settings.guides.selected.isEmpty {
                 GuideSelectionRow(guides: worker.setup.settings.guides, settings: worker.setup.settings)
@@ -1381,7 +1368,7 @@ struct BarView: View {
                     solve(voice.fix)
                 }
             }
-            if !replies && !worker.pointing.active { block; turnedOff }
+            if !finished && !worker.pointing.active { block; turnedOff }
             if bar.lists { earlier }
             if isPaused, !bar.dockAtTop { pausedStep; taskRow }
         }
@@ -1420,9 +1407,9 @@ struct BarView: View {
             HStack(alignment: lines, spacing: 6) { field; HStack(spacing: 6) { tools }.padding(.vertical, Self.over) }.padding(.leading, 6).padding(.trailing, edge - 14)
         } else if model.side {
             let left = bar.dockAtLeft, row = HStack(spacing: 6) {
-                if left { corner; primary; extra; tools } else if !replies { face }
+                if left { corner; primary; extra; tools } else if !finished { face }
                 Spacer(minLength: 0)
-                if !left { tools; extra; primary; corner } else if !replies { face }
+                if !left { tools; extra; primary; corner } else if !finished { face }
             }.padding(.vertical, Self.over).padding(left ? .leading : .trailing, -4)
             VStack(alignment: .leading, spacing: 10) {
                 if bar.dockAtTop { row }
@@ -1431,7 +1418,7 @@ struct BarView: View {
             }
         } else {
             HStack(alignment: lines, spacing: 10) {
-                if !replies { face }
+                if !finished { face }
                 field
                 HStack(spacing: 6) { tools; extra; primary; corner }.padding(.vertical, Self.over).padding(.trailing, -4)
             }
@@ -1454,17 +1441,15 @@ struct BarView: View {
     private var resumes: Bool { waits && !typed && !voice.listening && !worker.pointing.active }
 
     @ViewBuilder private var primary: some View {
-        if voice.listening { finish } else if worker.pointing.choosing || worker.pointing.armed { EmptyView() } else if typed || search { send } else if speaks { speak(wide: true) } else if worker.pointing.item != nil { send } else if worker.host == nil { setUpVoice }
+        if voice.listening { finish } else if worker.pointing.choosing || worker.pointing.armed { EmptyView() } else if typed || search { send } else if speaks { speak(wide: true) }
     }
 
     @ViewBuilder private var corner: some View {
-        let wide = isPaused ? model.side ? 58.0 : 78 : 30
         if voice.listening {
             Button(action: bar.drop) {
-                Group { if isPaused { Text("Cancel") } else { Image(systemName: "xmark") } }.font(.system(size: 13, weight: isPaused ? .medium : .semibold)).frame(width: wide, height: Self.tall)
-                    .background(Capsule().fill(.primary.opacity(0.1))).contentShape(Rectangle())
+                pill("xmark", nil)
             }.buttonStyle(.plain).help("Cancel recording").accessibilityLabel("Cancel recording")
-        } else if isPaused { stop } else if !worker.pointing.active, worker.phase == .idle || finished { more } else { Color.clear.frame(width: wide, height: Self.tall) }
+        } else if isPaused { stop } else if !worker.pointing.active, worker.phase == .idle || finished { more } else { Color.clear.frame(width: isPaused ? cornerWidth : Self.tall, height: Self.tall) }
     }
 
     /// Next to the main one while nothing is typed: the task goes on as it was, or the picture goes without words.
@@ -1477,22 +1462,19 @@ struct BarView: View {
         if !voice.listening {
             if !worker.pointing.active {
                 Button(action: bar.armPoint) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "scope").font(.system(size: 15, weight: .semibold))
-                        if !model.side, isPaused || !typed { Text("Point").font(.system(size: 13, weight: .medium)) }  // the words need the room
-                    }.foregroundStyle(Color.hint).frame(minWidth: 30).frame(height: Self.tall).contentShape(Rectangle())
+                    pill("scope", model.side || typed ? nil : "Point")
                 }.buttonStyle(.plain).help("Point at part of the screen").accessibilityLabel("Point at part of the screen")
                     .accessibilityHint("Draw a rectangle around what you want to ask about or find.")
             }
             if typed, !search {
-                if speaks { speak(wide: false) } else if worker.host == nil, !worker.pointing.active { setUpVoice }
+                if speaks { speak(wide: false) }
             }
         }
     }
 
     private var send: some View {
         let point = worker.pointing.item != nil, text = point ? pointAction : "Send"
-        return Button(action: bar.send) { Text(text).frame(minWidth: 62) }.buttonStyle(Filled(tall: true))
+        return Button(action: bar.send) { pill(nil, text, dark: true) }.buttonStyle(.plain)
             .help(point && worker.pointing.mode == .ask && worker.pointing.destination == .hansom && worker.setup.settings.filledIn ? "Ask using " + worker.setup.settings.guideProvider : text)
             .disabled(worker.pointing.pending != nil || point && (worker.pointing.mode == .ask && worker.pointing.visual == nil ||
                       (worker.pointing.mode != .ask || worker.pointing.destination != .hansom) && !typed))
@@ -1526,7 +1508,7 @@ struct BarView: View {
             if model.update { Button("Update Hansom…") { NSApp.sendAction(#selector(App.showUpdates), to: NSApp.delegate, from: nil) } }
             Button("Settings…") { bar.settings(nil) }
         } label: {
-            Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.hint).frame(width: 30, height: Self.tall).contentShape(Rectangle())
+            pill("ellipsis", nil)
                 .overlay(alignment: .topTrailing) { if model.update { Circle().fill(Color(nsColor: Face.amberColor)).frame(width: 7, height: 7).padding(3) } }
         }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().disabled(voice.listening)
             .help("More").accessibilityLabel("More").accessibilityValue(model.update ? "Update available" : "")
@@ -1563,7 +1545,7 @@ struct BarView: View {
             Button { bar.open(session) } label: {
                 Text(session.line).font(.system(size: 13)).lineLimit(1).frame(maxWidth: .infinity, minHeight: Self.row, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityAddTraits(model.chosen == session.id ? .isSelected : [])
-            if model.sure == session.id { Button("Delete") { bar.delete(session) }.buttonStyle(Filled(small: true, red: true)).accessibilityLabel("Delete “\(session.title)”") } else { icon("xmark", "Delete “\(session.title)”") { bar.delete(session) } }
+            if model.sure == session.id { Button("Delete") { bar.delete(session) }.buttonStyle(Filled(red: true)).accessibilityLabel("Delete “\(session.title)”") } else { icon("xmark", "Delete “\(session.title)”") { bar.delete(session) } }
         }
         .frame(height: Self.row).padding(.leading, 8).padding(.trailing, 4)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(model.chosen == session.id ? 0.12 : model.over == session.id ? 0.07 : 0)))
@@ -1597,14 +1579,6 @@ struct BarView: View {
     private var indent: Double { model.side ? 0 : 34 }
 
     private var face: some View { Face(mood: mood, calls: model.calls, hears: voice.hears, level: voice.level) }
-
-    /// There is something to read before the next words.
-    private var replies: Bool {
-        switch worker.phase {
-        case .answer, .problem, .stopped: true
-        default: false
-        }
-    }
 
     @ViewBuilder private var turnedOff: some View {
         if finished, let app = worker.wants, let front = bar.front() {
@@ -1679,8 +1653,8 @@ struct BarView: View {
                 let yes = worker.host == nil ? "Yes" : "Allow Access"
                 asks(words) {
                     HStack(spacing: 8) {
-                        Button(hasKeyboard ? no + "  Esc" : no) { bar.answerButton(false, for: request) }.buttonStyle(Filled(quiet: true, tall: true))
-                        Button(hasKeyboard ? yes + "  ↩" : yes) { bar.answerButton(true, for: request) }.buttonStyle(Filled(quiet: !hasKeyboard, tall: true))
+                        Button { bar.answerButton(false, for: request) } label: { pill(nil, hasKeyboard ? no + "  Esc" : no) }.buttonStyle(.plain)
+                        Button { bar.answerButton(true, for: request) } label: { pill(nil, hasKeyboard ? yes + "  ↩" : yes, dark: hasKeyboard) }.buttonStyle(.plain)
                     }
                 }
             }
@@ -1691,7 +1665,7 @@ struct BarView: View {
 
     private var copyCells: some View {
         Button(model.copied ? "Copied" : "Copy cells") { bar.copyCells() }
-            .buttonStyle(Filled(quiet: true, small: true))
+            .buttonStyle(Filled())
             .help("Copy the cells for you to paste into your spreadsheet.")
     }
 
@@ -1709,7 +1683,7 @@ struct BarView: View {
                     HStack(spacing: 0) {
                         if let task = worker.task { took(task) }
                         Spacer(minLength: 0)
-                        Button(model.copied ? "Copied" : "Copy") { bar.copy(text) }.buttonStyle(Filled(quiet: true, small: true)).accessibilityLabel(model.copied ? "Copied" : "Copy answer")
+                        Button(model.copied ? "Copied" : "Copy") { bar.copy(text) }.buttonStyle(Filled()).accessibilityLabel(model.copied ? "Copied" : "Copy answer")
                     }
                 }
             }.font(.system(size: 12)).foregroundStyle(Color.hint).frame(height: 24).padding(.trailing, -6)
@@ -1729,8 +1703,8 @@ struct BarView: View {
 
     @ViewBuilder private func solve(_ fix: Worker.Fix?) -> some View {
         switch fix {
-        case .page(let page): Button("Settings…") { bar.settings(page) }.buttonStyle(Filled(quiet: typed || voice.listening))
-        case .allow(let what): Button("Allow…") { worker.setup.allowed ? Setup.open(what) : bar.settings(nil) }.buttonStyle(Filled(quiet: typed || voice.listening))  // while one is missing, Hansom's own window leads there
+        case .page(let page): Button { bar.settings(page) } label: { pill(nil, "Settings…", dark: !typed && !voice.listening) }.buttonStyle(.plain)
+        case .allow(let what): Button { worker.setup.allowed ? Setup.open(what) : bar.settings(nil) } label: { pill(nil, "Allow…", dark: !typed && !voice.listening) }.buttonStyle(.plain)  // while one is missing, Hansom's own window leads there
         case nil: EmptyView()
         }
     }
@@ -1761,7 +1735,7 @@ struct BarView: View {
     private func off(_ app: URL, _ turnOn: @escaping () -> Void) -> some View {
         let name = app.deletingPathExtension().lastPathComponent, never = Access.never(app)
         return row(sign: "lock.fill", never ? "Hansom never uses \(name)." : "\(name) is off for Hansom." + (Access.note(Access.id(app), app).map { "\n\($0)." } ?? "")) {
-            if !never { Button("Turn On", action: turnOn).buttonStyle(Filled(quiet: true)) }
+            if !never { Button(action: turnOn) { pill(nil, "Turn On") }.buttonStyle(.plain) }
         }
     }
 
@@ -1773,7 +1747,7 @@ struct BarView: View {
                 Fits(most: bar.tallest) { Text(text).font(.system(size: 16)).lineSpacing(4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
             }.frame(minHeight: 24)
             HStack(spacing: 8, content: buttons)
-        }.padding(.leading, sign == nil && !replies ? indent : 0)
+        }.padding(.leading, sign == nil && !finished ? indent : 0)
     }
 
     private func icon(_ sign: String, _ name: String, _ action: @escaping () -> Void) -> some View {
@@ -1805,8 +1779,6 @@ struct Fits<Content: View>: View {
 /// Words, and the buttons for them: beside each other where both fit in one line, else the buttons under them. So words are never under a button, however wide it is.
 struct Beside: Layout {
     var gap = 10.0
-    /// The buttons are with the last line, and not in the middle.
-    var low = false
 
     private func parts(_ width: CGFloat?, _ all: Subviews) -> (words: CGSize, buttons: CGSize, beside: Bool, width: CGFloat) {
         let one = all[0].sizeThatFits(.unspecified), buttons = all[1].sizeThatFits(.unspecified)
@@ -1822,8 +1794,8 @@ struct Beside: Layout {
 
     func placeSubviews(in at: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let p = parts(at.width, subviews)
-        subviews[0].place(at: CGPoint(x: at.minX, y: p.beside && !low ? at.midY - p.words.height / 2 : at.minY), proposal: ProposedViewSize(width: p.beside && p.buttons.width > 0 ? at.width - gap - p.buttons.width : at.width, height: p.words.height))
-        subviews[1].place(at: CGPoint(x: at.maxX, y: p.beside && !low ? at.midY : at.maxY), anchor: p.beside && !low ? .trailing : .bottomTrailing, proposal: .unspecified)
+        subviews[0].place(at: CGPoint(x: at.minX, y: p.beside ? at.midY - p.words.height / 2 : at.minY), proposal: ProposedViewSize(width: p.beside && p.buttons.width > 0 ? at.width - gap - p.buttons.width : at.width, height: p.words.height))
+        subviews[1].place(at: CGPoint(x: at.maxX, y: p.beside ? at.midY : at.maxY), anchor: p.beside ? .trailing : .bottomTrailing, proposal: .unspecified)
     }
 }
 
@@ -1989,17 +1961,10 @@ struct Answer: NSViewRepresentable {
 
 /// The system's own buttons turn gray in a window without the keyboard, and the bar mostly has none.
 struct Filled: ButtonStyle {
-    var quiet = false, small = false, red = false, wide = false, tall = false
-    func makeBody(configuration c: Configuration) -> some View { c.label.modifier(Look(quiet: quiet, small: small, red: red, wide: wide, tall: tall)).opacity(c.isPressed ? 0.7 : 1) }
-
-    struct Look: ViewModifier {
-        var quiet: Bool, small = false, red = false, wide = false, tall = false
-
-        func body(content: Content) -> some View {
-            content.font(.system(size: small ? 11 : 13, weight: .medium)).foregroundStyle(red ? Color.white : quiet ? .primary : .grey(1, dark: 0.11))
-                .padding(.horizontal, small ? 9 : 12).frame(height: small ? 20 : tall ? 30 : 24).fixedSize(horizontal: !wide, vertical: true)
-                .background(Capsule().fill(red ? Color(red: 0.8, green: 0.13, blue: 0.11) : quiet ? .primary.opacity(0.1) : .grey(0.11, dark: 1))).contentShape(Rectangle())
-        }
+    var red = false
+    func makeBody(configuration c: Configuration) -> some View {
+        c.label.font(.system(size: 11, weight: .medium)).foregroundStyle(red ? Color.white : .primary).padding(.horizontal, 9).frame(height: 20).fixedSize()
+            .background(Capsule().fill(red ? Color(red: 0.8, green: 0.13, blue: 0.11) : .primary.opacity(0.1))).contentShape(Rectangle()).opacity(c.isPressed ? 0.7 : 1)
     }
 }
 

@@ -473,19 +473,13 @@ final class Worker: ObservableObject {
         case (.working, .clicked) where overStop(): stop()
         case (.asking, .clicked) where !overBar() && isForAnotherApp(event): break  // the question waits
         case (.asking, .clicked) where !overBar(), (.asking, .typed) where app?.isActive == true && !NSApp.windows.contains(where: \.isKeyWindow):  // what the question is about may be another thing now
-            resumed()
-            phase = .working
-            pause(moved: false)
+            visit()
         // The panel handles its own buttons and waits to distinguish a click from a drag.
         case (.working, .clicked) where overBar(): break
         case (.paused, .clicked) where overBar(): stillSince = now()
         case (.working, .acted): pause(moved: steps == stepsAtStart)
-        case (.working, .typed), (.working, .clicked):
-            pause(moved: false)
-        case (.working, .escaped): pause(moved: false)
+        case (.working, .typed), (.working, .clicked), (.working, .escaped), (.paused, .typed), (.paused, .clicked): pause(moved: false)
         case (.paused, .moved): stillSince = now()
-        case (.paused, .typed), (.paused, .clicked):
-            pause(moved: false)
         case (.paused, .acted):
             stillSince = now()
             if case .paused(_?) = phase, steps != stepsAtStart || composing() { phase = .paused(goesOn: nil) }

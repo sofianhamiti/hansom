@@ -256,7 +256,7 @@ pub struct Memory {
     said: Vec<String>,
     sent: Vec<String>,
     /// Where Save was pressed and nothing was changed since: once more may store it twice.
-    saved: HashSet<String>,
+    saved: Vec<gate::Saved>,
     screens: Screens,
     /// The line under way, and what it sends.
     running: Option<(String, Option<String>)>,
@@ -688,6 +688,13 @@ impl Harness {
         (at_source && !stays).then(|| "This is, or may be, the page the user pointed to: leave it as it is. Write open \"https://...\" with an address or a search: that makes a tab of its own. Then work there.".into())
     }
 
+    /// Once the page is another, its Save is too.
+    fn keep_saved(&self, list: Option<&List>) {
+        let Some(l) = list.filter(|l| !l.els.is_empty()) else { return };
+        let app = self.app.state.borrow();
+        self.m.borrow_mut().saved.retain(|s| s.stands(&app.app, l));
+    }
+
     async fn step(&self, c: &Cmd, f: &Rc<Frame>, list: Lists<'_>) -> Did {
         let app = &self.app;
         if let Some(why) = self.off_limits(c, list) {
@@ -887,16 +894,16 @@ impl Harness {
         if matches!(c.what, Do::Insert(..)) && on.as_ref().is_some_and(El::secure) {
             return self.no_secret(c);
         }
-        let page = format!("{}\t{}\t", app.state.borrow().app, now.as_ref().and_then(|l| l.place()).unwrap_or(""));
-        let form = format!("{page}{}", on.as_ref().map_or("", |e| &e.dialog));
-        let (saves, edits) = (gate::saves(c, on.as_ref()), gate::edits(c, on.as_ref()));
+        let edits = gate::edits(c, on.as_ref());
+        let its = if matches!(c.what, Do::Press(_)) { list.map(|l| &**l) } else { now.as_deref() };
+        let save = its.and_then(|l| gate::Saved::new(&app.state.borrow().app, c, on.as_ref(), l));
+        self.keep_saved(now.as_deref());
+        let again = save.as_ref().is_some_and(|s| self.m.borrow().saved.iter().any(|o| o.same(s)));
         let verdict = match &on {
-            Some(e) if saves && verdict == Verdict::Run && self.m.borrow().saved.contains(&form) => {
-                Verdict::Ask(format!(
-                    "Press “{}” again?\nIt was pressed before and nothing was changed since. It may be saved twice.",
-                    cut(e.name(), 80)
-                ))
-            }
+            Some(e) if again && verdict == Verdict::Run => Verdict::Ask(format!(
+                "Press “{}” again?\nIt was pressed before and nothing was changed since. It may be saved twice.",
+                cut(e.name(), 80)
+            )),
             _ => verdict,
         };
         let mut confirmed = false;
@@ -1036,10 +1043,12 @@ impl Harness {
         }
         m.finder |= finder;
         m.sent.extend(sends);
-        if saves {
-            m.saved.insert(form);
-        } else if edits {
-            m.saved.retain(|s| !s.starts_with(&page));
+        if let Some(save) = save {
+            m.saved.retain(|s| !s.same(&save));
+            m.saved.push(save);
+        } else if edits && let Some(l) = &now {
+            let page = gate::Saved::page(&app.state.borrow().app, l);
+            m.saved.retain(|s| !s.is_on(&page));
         }
         m.said.clear(); // said before this step: not the answer
         Did::Ok
@@ -1321,6 +1330,7 @@ impl Harness {
 
     /// What to ask the model, and whether it gets the list without a picture.
     fn request(&self, turn: u32, f: &Frame, list: Lists<'_>) -> (Ask, bool, Option<CropContext>) {
+        self.keep_saved(list.map(|l| &**l).filter(|l| l.frame_seq == f.seq));
         // A command acknowledgement alone says nothing about the value currently in the field.
         if !Self::unseen(&self.m.borrow(), &self.app.state.borrow().app)
             && let Some(list) = list.filter(|l| l.frame_seq == f.seq)
@@ -2822,6 +2832,26 @@ mod tests {
         }
         h.m.borrow_mut().tell("What did you save?", false);
         assert_eq!(h.m.borrow().saved.len(), 1); // also in the next task of this conversation
+        // Another button of that name, and the same button on a page that says something else, are another Save.
+        let press = |n: i64| Cmd { raw: format!("press #{n}"), what: Do::Press(n) };
+        let of = |n: i64, heading: &str, more: &[&str]| {
+            let mut l = List::clone(&list);
+            l.els[2].title = "Save plan".into();
+            for (i, text) in std::iter::once(&heading).chain(more).enumerate() {
+                l.els[5 + i] =
+                    El { n: 6 + i as i64, role: "AXStaticText".into(), value: text.to_string(), ..El::default() };
+            }
+            (gate::Saved::new("Example", &press(n), l.get(n), &l).unwrap(), l)
+        };
+        let (north, page) = of(2, "North desk", &[]);
+        assert!(
+            of(2, "North desk", &["10:59:01", "Last sync: 2 s ago"])
+                .0
+                .stands("Example", &of(2, "North desk", &["11:00:12", "Last sync: 1 min ago"]).1)
+        );
+        assert!(north.stands("Example", &page) && !north.same(&of(3, "North desk", &[]).0));
+        assert!(north.stands("Example", &of(2, "North desk", &["Your request was sent."]).1));
+        assert!(!north.stands("Example", &of(2, "South desk", &[]).1));
     }
 
     #[test]

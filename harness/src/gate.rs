@@ -46,6 +46,8 @@ res! {
     BUY_LABEL = r"(?i)^(?:cumpără|köp nu|купити|קנייה)$";
     /// With such a button around, Return is not for the one that deletes.
     KEEPS = r"(?i)^\s*(?:save|update|add|create|done|ok)\b";
+    /// A number and its unit: "2 s", "1 min", "11:00:12".
+    COUNTED = r"\d+(?:[:.,]\d+)*\s*\p{L}*";
     /// A button that stores what a form holds.
     SAVES = r"(?i)^\s*(?:save|update|create|enregistrer|guardar|salvar|salva|speichern|opslaan|zapisz|保存|儲存)\b";
     /// A button that settles something, whatever it is about.
@@ -195,10 +197,59 @@ fn commits(e: &El, drag: bool) -> bool {
             && (hit(&YES, e.name()) || foreign && !hit(&NO, e.name()))
 }
 
-/// Presses a button that stores what a form holds.
-pub fn saves(c: &Cmd, on: Option<&El>) -> bool {
-    matches!(c.what, Do::Press(_) | Do::Click { .. })
-        && on.is_some_and(|e| e.kind() == "button" && hit(&SAVES, e.name()))
+/// A Save that was pressed: where, which button, and what stood on the page. The same again, with all of that still
+/// there and nothing edited, may store it twice.
+pub struct Saved {
+    page: String,
+    button: (String, String, usize),
+    texts: Vec<String>,
+}
+
+impl Saved {
+    /// `l`: the list that `on` is from.
+    pub fn new(app: &str, c: &Cmd, on: Option<&El>, l: &List) -> Option<Self> {
+        let e = on.filter(|e| e.kind() == "button" && hit(&SAVES, e.name()))?;
+        let texts = l.els.iter().filter(|e| e.page || !l.in_browser()).filter_map(text_of).map(Self::still).collect();
+        matches!(c.what, Do::Press(_) | Do::Click { .. }).then(|| Self {
+            page: Self::page(app, l),
+            button: Self::which(e, l),
+            texts,
+        })
+    }
+
+    /// Without what a clock or a counter changes by itself.
+    fn still(text: &str) -> String {
+        COUNTED.replace_all(text, "").into_owned()
+    }
+
+    pub fn page(app: &str, l: &List) -> String {
+        format!("{app}\t{}", l.place().unwrap_or(""))
+    }
+
+    /// By its name, and how many of that name are before it.
+    fn which(e: &El, l: &List) -> (String, String, usize) {
+        let same = |o: &&El| o.kind() == "button" && (o.name(), &o.dialog) == (e.name(), &e.dialog);
+        let before = l.els.iter().filter(same).take_while(|o| o.n != e.n).count();
+        (e.name().into(), e.dialog.clone(), before)
+    }
+
+    pub fn same(&self, o: &Self) -> bool {
+        (&self.page, &self.button) == (&o.page, &o.button)
+    }
+
+    pub fn is_on(&self, page: &str) -> bool {
+        self.page == page
+    }
+
+    /// Nothing that was there is gone. Of another page it is not known.
+    pub fn stands(&self, app: &str, l: &List) -> bool {
+        let there = |t: &String| {
+            l.els.iter().filter_map(text_of).any(|s| Self::still(s) == *t)
+                || l.above.iter().chain(&l.below).any(|s| Self::still(s).contains(t))
+        };
+        self.page != Self::page(app, l)
+            || l.els.iter().any(|e| Self::which(e, l) == self.button) && self.texts.iter().all(there)
+    }
 }
 
 /// Changes what a form holds. Opening a menu does not, picking from it does.
