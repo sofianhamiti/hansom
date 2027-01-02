@@ -253,13 +253,20 @@ impl WebForm {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) enum Submission {
+    First,
+    Additional,
+    RepeatedFromPriorTask,
+}
+
 pub(super) struct Delivery {
     pub form: WebForm,
     /// The desktop replied to the latest activation before the task stopped.
     pub acknowledged: bool,
     pub posted: Option<(i64, f64)>,
     pub target: Option<i64>,
-    pub additional: bool,
+    pub submission: Submission,
     pub linked_editor: Option<String>,
     pub notes: Vec<String>,
     pub blocked: bool,

@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
 
 use crate::app::App;
-use crate::form::{Delivery, WebForm};
+use crate::form::{Delivery, Submission, WebForm};
 use crate::gate::{self, Look, Verdict};
 use crate::lines::{self, Cmd, Do};
 use crate::model::{Ask, Model, Settings};
@@ -985,7 +985,7 @@ impl Harness {
                     let words: Option<Vec<_>> = text
                         .lines()
                         .filter(|l| !l.trim().is_empty())
-                        .map(|line| list.into_iter().chain(&r.kept).find_map(|page| page.stands(line)))
+                        .map(|line| list.into_iter().chain(&r.kept).find_map(|page| page.result_excerpt(line)))
                         .collect();
                     if let Some(words) = words.filter(|words| !words.is_empty()) {
                         self.m.borrow_mut().seen_notes.extend(words);
@@ -1136,6 +1136,7 @@ impl Harness {
         }
         let initial_target = (app.state.borrow().app.clone(), app.state.borrow().first_seq);
         let mut correction = None;
+        let mut submission = Submission::First;
         if let Some(current) = &form {
             let m = self.m.borrow();
             let previous = m.deliveries.iter().rev().find(|d| d.form.same_action(current));
@@ -1177,6 +1178,7 @@ impl Harness {
                     }
                     return self.deny("A Save was already requested on this form. Do not repeat it or reload the page. Report what was seen and continue other requested work.");
                 }
+                submission = Submission::Additional;
                 correction = Some(if navigated {
                     format!(
                         "A link on the earlier editor {} opened {} at the same address. Send these values there?\n{}",
@@ -1192,6 +1194,7 @@ impl Harness {
                     drop(m);
                     return self.stale_save(c, Some(current));
                 }
+                submission = Submission::RepeatedFromPriorTask;
                 correction = Some(format!(
                     "A previous task requested the same values. Submit them again with {}?\n{}",
                     current.target(),
@@ -1381,7 +1384,7 @@ impl Harness {
                 acknowledged: false,
                 posted: None,
                 target: first_seq,
-                additional: correction.is_some(),
+                submission,
                 linked_editor: None,
                 notes: Vec::new(),
                 blocked: false,
@@ -2529,8 +2532,12 @@ impl Harness {
         let mut seen: HashSet<_> = m.deliveries.iter().flat_map(|d| d.notes.iter().cloned()).collect();
         for d in &m.deliveries {
             let action = if d.acknowledged { "Pressed" } else { "Delivery was not confirmed for" };
-            let approval = if d.additional { " after your approval" } else { "" };
-            lines.push(format!("{action} {}{approval}{}.", d.form.target(), d.form.sent_edits()));
+            let details = match d.submission {
+                Submission::First => d.form.sent_edits(),
+                Submission::Additional => format!(" after your approval{}", d.form.sent_edits()),
+                Submission::RepeatedFromPriorTask => format!(" after your approval with {}", d.form.values()),
+            };
+            lines.push(format!("{action} {}{details}.", d.form.target()));
             for note in &d.notes {
                 lines.push(format!("The editor showed “{note}”."));
             }
@@ -3304,11 +3311,25 @@ mod tests {
         (app.newest().unwrap(), list)
     }
 
+    async fn await_request(app: &App, id: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !app.is_waiting(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("host request {id} was never sent"));
+    }
+
     async fn answer(app: &App, id: u64, result: serde_json::Value) {
-        while !app.is_waiting(id) {
-            tokio::task::yield_now().await;
-        }
+        await_request(app, id).await;
         app.answered(id, result);
+    }
+
+    async fn await_capture(app: &App) {
+        tokio::time::timeout(Duration::from_secs(5), app.capture_requested.notified())
+            .await
+            .expect("no post-approval capture was requested");
     }
 
     #[tokio::test]
@@ -3540,7 +3561,7 @@ mod tests {
             let host = async {
                 answer(&app, 2, json!({"yes":allow, "at":3.1})).await;
                 if allow {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    await_capture(&app).await;
                     editor(&app, 4, "First", "Graz", "AT");
                     answer(&app, 3, json!({"ok":true,"at":4.2})).await;
                 }
@@ -3639,7 +3660,7 @@ mod tests {
         let (second, b) = editor_page(5, "Second job");
         let host = async {
             answer(&app, 4, json!({"yes":true,"at":5.1})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            await_capture(&app).await;
             editor_page(6, "Second job");
             answer(&app, 5, json!({"ok":true,"at":6.2})).await;
         };
@@ -3653,7 +3674,7 @@ mod tests {
             );
         }
         assert!(h.step(&save, &second, Some(&b)).await == Did::No);
-        assert!(h.m.borrow().deliveries[1].additional);
+        assert!(h.m.borrow().deliveries[1].submission == Submission::Additional);
         assert!(h.outcome(Ok("Done".into())).1.contains("You declined another submission of"));
     }
 
@@ -3695,6 +3716,7 @@ mod tests {
             assert!(receipt.contains(expected), "{receipt}");
         }
         assert!(h.m.borrow().submitted_only()); // A linked page alone cannot establish storage failure.
+        assert!(!receipt.contains("Country = IT")); // The first Save verified just the City edit.
         h.m.borrow_mut().answer = Some((false, receipt));
         h.m.borrow_mut().tell("I checked the app; save Graz again.", false);
         h.rest();
@@ -3708,12 +3730,14 @@ mod tests {
         let (f, list) = rotated(6);
         let host = async {
             answer(&app, 4, json!({"yes":true,"at":6.2})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            await_capture(&app).await;
             rotated(7);
             answer(&app, 5, json!({"ok":true,"at":7.1})).await;
         };
         let (did, _) = tokio::join!(h.step(&save, &f, Some(&list)), host);
         assert!(did == Did::Ok && h.m.borrow().deliveries.len() == 1);
+        let (_, receipt, _) = h.outcome(Ok(String::new()));
+        assert!(receipt.contains("after your approval with City = Graz, Country = IT."), "{receipt}");
         let wire = app.sent_run.borrow();
         let run = wire.as_ref().unwrap();
         assert_eq!((&run["confirmed"], &run["window_token"], &run["frame_seq"]), (&json!(true), &json!(8), &json!(7)));
@@ -3746,7 +3770,7 @@ mod tests {
             let host = async {
                 answer(&app, 2, json!({"yes":allow,"at":4.1})).await;
                 if allow {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    await_capture(&app).await;
                     page(3, "reloaded"); // In-flight frame captured before Yes.
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     assert!(!app.is_waiting(3));
@@ -3796,7 +3820,7 @@ mod tests {
         let (f, l) = page(2, "South", "Venice", "North");
         let host = async {
             answer(&app, 3, json!({"yes":true,"at":2.2})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            await_capture(&app).await;
             page(3, "South", "Venice", "North");
             answer(&app, 4, json!({"ok":true,"at":3.1})).await;
         };
@@ -3811,7 +3835,7 @@ mod tests {
         assert_eq!(h.m.borrow().deliveries[1].linked_editor.as_deref(), Some("North"));
         let host = async {
             answer(&app, 7, json!({"yes":true,"at":6.2})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            await_capture(&app).await;
             page(7, "North", "Milan", "South");
             answer(&app, 8, json!({"ok":true,"at":7.1})).await;
         };
@@ -3880,7 +3904,7 @@ mod tests {
         let (f, changed) = editor(&app, 2, "work", "Rome", "IT");
         let host = async {
             answer(&app, 2, json!({"yes":true,"at":9.5})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            await_capture(&app).await;
             editor(&app, 3, "work", "Rome", "IT"); // arrives late but predates the decision
             tokio::time::sleep(Duration::from_millis(10)).await;
             assert!(!app.is_waiting(3));
@@ -3936,7 +3960,7 @@ mod tests {
             let (f, list) = editor(&app, seq, "create", name, "AT");
             let host = async {
                 answer(&app, seq as u64, json!({"yes":true,"at":seq as f64+0.1})).await;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                await_capture(&app).await;
                 editor(&app, seq + 1, "create", name, "AT");
                 answer(&app, seq as u64 + 1, json!({"ok":true,"at":(seq+1) as f64+0.1})).await;
             };
@@ -4022,7 +4046,7 @@ mod tests {
             Cmd { raw: "click 82 21".into(), what: Do::Click { x: 82, y: 21, button: "left".into(), count: 1 } };
         let host = async {
             answer(&app, 2, json!({"yes":true,"at":2.1})).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            await_capture(&app).await;
             let (_, first) = page(100, "North", 110, 7); // Wrong approved values and no Save at the planned point.
             assert!(first.at(82, 21).is_none());
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4050,9 +4074,7 @@ mod tests {
             tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.2})));
             let (f, list) = editor(&app, 2, "loc", "Graz", "AT");
             let host = async {
-                while !app.is_waiting(2) {
-                    tokio::task::yield_now().await;
-                }
+                await_request(&app, 2).await;
                 let (_, mut changed) = editor(&app, 3, "loc", "Graz", if change == "field" { "DE" } else { "AT" });
                 match change {
                     "title" => Rc::make_mut(&mut changed).els[1].value = "Other record".into(),
@@ -4062,7 +4084,7 @@ mod tests {
                 }
                 *app.list.borrow_mut() = Some(changed);
                 app.answered(2, json!({"yes":true,"at":2.1}));
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                await_capture(&app).await;
                 let mut latest = (*app.list.borrow().clone().unwrap()).clone();
                 latest.frame_seq = 4;
                 app.frame(4, 4.0, jpeg(4));
@@ -4091,10 +4113,7 @@ mod tests {
         let press = Cmd { raw: "press #3".into(), what: Do::Press(3) };
         let desktop = async {
             for id in 1..=2 {
-                while !app.is_waiting(id) {
-                    tokio::task::yield_now().await;
-                }
-                app.answered(id, json!({"ok":true,"at":1.5}));
+                answer(&app, id, json!({"ok":true,"at":1.5})).await;
             }
         };
         let actions = async {
@@ -4120,7 +4139,7 @@ mod tests {
             form,
             acknowledged: true,
             posted: None,
-            additional: false,
+            submission: Submission::First,
             target: Some(1),
             linked_editor: None,
             notes: Vec::new(),
@@ -4163,11 +4182,13 @@ mod tests {
         assert!(h.r.borrow().t.done.is_none() && !h.m.borrow().submitted_only());
 
         let (f, mut other) = editor(&app, 3, "directory", "", "");
-        for text in ["Carson", "Gross", "carson@example.comz", "Draft exported"] {
-            Rc::make_mut(&mut other).els.push(El { page: true, ..field("AXStaticText", "", text) });
+        for (x, y, text) in
+            [(5, 75, "Carson"), (35, 75, "Gross"), (75, 75, "carson@example.comz"), (5, 99, "Draft exported")]
+        {
+            Rc::make_mut(&mut other).els.push(El { page: true, x, y, ..field("AXStaticText", "", text) });
         }
         *app.list.borrow_mut() = Some(other.clone());
-        let evidence = "Carson\nGross\ncarson@example.comz\nDraft exported";
+        let evidence = "Carson | Gross | carson@example.comz\nDraft exported";
         assert!(h.step(&cmd(&format!("done result {}", json!(evidence))), &f, Some(&other)).await == Did::Ok);
         let (ok, receipt, _) = h.outcome(Ok(evidence.into()));
         assert!(!ok && !h.m.borrow().submitted_only() && receipt.contains(reason));
@@ -4251,9 +4272,7 @@ mod tests {
         let f = app.newest().unwrap();
         let c = Cmd { raw: "insert a".into(), what: Do::Insert(None, "a".into()) };
         let reply = async {
-            while !app.is_waiting(1) {
-                tokio::task::yield_now().await;
-            }
+            await_request(&app, 1).await;
             app.frame(2, 8.0, before.clone());
             app.answered(1, json!({"ok":false,"error":"insert_unconfirmed: readback timed out","at":9.0}));
         };
@@ -4293,10 +4312,7 @@ mod tests {
         let app_replies = async {
             for (n, reply) in replies.into_iter().enumerate() {
                 let id = n as u64 + 1;
-                while !app.is_waiting(id) {
-                    tokio::task::yield_now().await;
-                }
-                app.answered(id, reply);
+                answer(&app, id, reply).await;
             }
         };
         let steps = async {
@@ -4324,10 +4340,7 @@ mod tests {
         let quoted = serde_json::to_string(data).unwrap();
         let insert = parse(&format!("insert {quoted}"));
         let refused = async {
-            while !app.is_waiting(1) {
-                tokio::task::yield_now().await;
-            }
-            app.answered(1, json!({"ok":false, "error":"insert_unsupported: grid not exposed"}));
+            answer(&app, 1, json!({"ok":false, "error":"insert_unsupported: grid not exposed"})).await;
         };
         let (did, ()) = tokio::join!(h.step(&insert, &frame, None), refused);
         assert!(did == Did::No);
@@ -4376,10 +4389,7 @@ mod tests {
             let f = app.newest().unwrap();
             let said = async {
                 for (n, a) in answers.iter().enumerate() {
-                    while !app.is_waiting(n as u64 + 1) {
-                        tokio::task::yield_now().await;
-                    }
-                    app.answered(n as u64 + 1, a.clone());
+                    answer(&app, n as u64 + 1, a.clone()).await;
                 }
             };
             let both = async { tokio::join!(h.step(&c, &f, None), said) };

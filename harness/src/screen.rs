@@ -350,8 +350,7 @@ impl List {
         self.shown(task, before).into_iter().map(line).collect()
     }
 
-    /// For the model, without one: as it stands on the screen, `#1 link "Garden flat" @40 | "120 a night" @140 | #2 button "Book" @240`.
-    pub fn rows(&self, task: &str, before: Option<&Names>) -> Vec<String> {
+    fn visual_rows(&self, task: &str, before: Option<&Names>) -> Vec<Vec<&El>> {
         let mut els = self.shown(task, before);
         let inside = |t: &El, e: &El| {
             let (x, y) = t.center();
@@ -369,8 +368,15 @@ impl List {
                 _ => rows.push(vec![e]),
             }
         }
-        let row = |mut r: Vec<&El>| {
+        for r in &mut rows {
             r.sort_by_key(|e| e.center().0);
+        }
+        rows
+    }
+
+    /// For the model, without a picture: as it stands on the screen.
+    pub fn rows(&self, task: &str, before: Option<&Names>) -> Vec<String> {
+        let row = |r: Vec<&El>| {
             let layer = if r[0].layer.is_empty() { String::new() } else { format!("(in open {}) ", r[0].layer) };
             // In quotes, so that a text of the app does not pass for a line of ours.
             // Where it is across: without that a table with empty cells cannot be read.
@@ -380,7 +386,7 @@ impl List {
             };
             layer + &r.iter().map(one).collect::<Vec<_>>().join(" | ")
         };
-        rows.into_iter().map(row).collect()
+        self.visual_rows(task, before).into_iter().map(row).collect()
     }
 
     /// The one control `name` means, or why there is none. `how`: press, fill or pick.
@@ -470,6 +476,32 @@ impl List {
         let mut els = self.els.iter().filter(|e| !e.is_field() && (e.page || !web));
         els.find_map(|e| find(e.name()).or_else(|| find(&e.value)))
             .or_else(|| self.above.iter().chain(&self.below).find_map(|l| find(l)))
+    }
+
+    /// A source excerpt, or whole cells selected left to right from one observed row.
+    pub fn result_excerpt(&self, text: &str) -> Option<String> {
+        if let Some(seen) = self.stands(text) {
+            return Some(seen);
+        }
+        let parts: Vec<_> = text.split(" | ").collect();
+        if parts.len() < 2 || parts.contains(&"") {
+            return None;
+        }
+        fn selected<'a>(parts: &[&str], mut cells: impl Iterator<Item = &'a str>) -> bool {
+            parts.iter().all(|p| cells.any(|s| s == *p))
+        }
+        let web = self.in_browser();
+        let rows = self.visual_rows("", None);
+        let visible = rows
+            .iter()
+            .flat_map(|r| {
+                r.chunk_by(|a, b| {
+                    a.x + a.w <= b.x && (a.page, &a.ancestor, &a.dialog) == (b.page, &b.ancestor, &b.dialog)
+                })
+            })
+            .filter(|part| selected(&parts, part.iter().filter(|e| e.is_text() && (e.page || !web)).map(|e| e.text())));
+        let offscreen = self.above.iter().chain(&self.below).filter(|row| selected(&parts, row.split(" | ")));
+        (visible.count() + offscreen.count() == 1).then(|| text.to_owned())
     }
 
     /// The address as the browser shows it.
@@ -635,6 +667,45 @@ mod tests {
         assert_eq!(l.stands("the guest's room").as_deref(), Some("The guest’s room"));
         let found = |s: &str| l.stands(s).unwrap_or_default();
         assert_eq!(says.map(found), ["Garden flat", "", "Task: pay", "", "", ""]);
+    }
+
+    #[test]
+    fn result_excerpts_preserve_selected_cells_from_one_observed_row() {
+        let mut l = list(serde_json::json!({"table":"t","frame_seq":20,"frame":[800,600],"elements":[],
+            "offscreen":{"above":[],"below":["Quill | Testperson | 555-0142 | quill.testperson@example.invalid"]}}));
+        let carson = ["Carson", "Gross", "123-456-7890", "carson@example.comz"];
+        let joe = ["Joe", "Blow", "123-456-7890", "joe@example.com"];
+        for (y, row) in [(271, carson), (317, joe)] {
+            for (x, value) in [40, 114, 224, 367].into_iter().zip(row) {
+                l.els.push(El {
+                    role: "AXStaticText".into(),
+                    value: value.into(),
+                    x,
+                    y,
+                    w: 50,
+                    h: 19,
+                    ..El::default()
+                });
+            }
+        }
+        for text in [
+            "Carson | Gross | 123-456-7890 | carson@example.comz",
+            "Carson | Gross | carson@example.comz",
+            "Quill | Testperson | quill.testperson@example.invalid",
+        ] {
+            assert_eq!(l.result_excerpt(text).as_deref(), Some(text));
+        }
+        for text in ["Carson | Gross | joe@example.com", "carson@example.comz | Carson", "Saved!"] {
+            assert_eq!(l.result_excerpt(text), None);
+        }
+        l.els[1].x = 40;
+        assert_eq!(l.result_excerpt("Carson | Gross"), None);
+        l.els[1].x = 114;
+        l.els.extend_from_within(..4);
+        for e in &mut l.els[8..] {
+            e.y = 350;
+        }
+        assert_eq!(l.result_excerpt("Carson | carson@example.comz"), None);
     }
 
     #[test]

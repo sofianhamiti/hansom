@@ -73,6 +73,8 @@ pub struct App {
     last_run: Cell<u64>,
     #[cfg(test)]
     pub sent_run: RefCell<Option<Value>>,
+    #[cfg(test)]
+    pub capture_requested: tokio::sync::Notify,
     /// Since when a question is open, and how long the earlier ones of this task were.
     asking: Cell<Option<Instant>>,
     asked: Cell<Duration>,
@@ -98,6 +100,8 @@ impl App {
             last_run: Cell::new(0),
             #[cfg(test)]
             sent_run: RefCell::default(),
+            #[cfg(test)]
+            capture_requested: tokio::sync::Notify::new(),
             asking: Cell::default(),
             asked: Cell::default(),
             log: RefCell::default(),
@@ -107,6 +111,10 @@ impl App {
     }
 
     pub fn send(&self, v: Value) {
+        #[cfg(test)]
+        if v["type"] == "capture" {
+            self.capture_requested.notify_one();
+        }
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{v}").and_then(|()| out.flush()); // without the app there is nobody to tell
     }
