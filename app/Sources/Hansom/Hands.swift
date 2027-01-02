@@ -11,6 +11,7 @@ struct Refused: Error {
 struct Job {
     var ticket: Int, action: String, pid: pid_t
     var entry: Entry?, text: String?, keys: [String] = []
+    var window: AXNode?  // a guarded Save must still target this sole window
     /// Where, in global points: one, or two for a drag.
     var points: [CGPoint] = []
     var button = CGMouseButton.left, count = 1, lines = (x: Int32(0), y: Int32(0))
@@ -98,6 +99,7 @@ final class Hands {
             job.points = at.isEmpty ? [] : [CGPoint(x: at.midX, y: at.midY)]
             // A text in another window of the app gets the focus and still not the keys: they went into the document in front.
             let own = entry.node.node(kAXWindowAttribute)
+            if let window = job.window, own.map(window.same) != true { throw Refused("stale_target: the control changed windows") }
             if job.action != "insert", let own, entry.node.isText, !entry.node.isInList, AXNode(pid: job.pid).node(kAXFocusedWindowAttribute).map(own.same) == false {
                 AXUIElementPerformAction(own.element, kAXRaiseAction as CFString)
                 _ = own.set(kAXMainAttribute, kCFBooleanTrue)
@@ -150,7 +152,15 @@ final class Hands {
         } else if node.pressable, !(behind && job.entry?.element.page == true) {  // a page behind says yes to this and does nothing
             try goOn()
             postedAt = now()
-            if node.press() { return }
+            let result = node.pressResult()
+            if result == .success { return }
+            if job.window != nil, result == .invalidUIElement || result == .actionUnsupported {
+                throw Refused("stale_target: the Save control is gone or no longer supports AXPress")
+            }
+            if result == .cannotComplete || job.window != nil {
+                // The app may have acted before its reply timed out. Never follow up with a click.
+                throw Refused("delivery_uncertain: AXPress was sent but the app did not acknowledge it")
+            }
         }
         try click()
     }
@@ -517,6 +527,7 @@ final class Hands {
         }
         postedAt = nil  // a try through Accessibility before this did nothing
         mouse(.move, at: p)
+        if job.window != nil { postedAt = nil } // Merely moving the pointer did not press Save.
         for n in 1...max(1, min(3, job.count)) {
             try goOn()
             mouse(.down, at: p, clicks: n)
@@ -670,7 +681,15 @@ final class Hands {
         for name in held.reversed() { try? key(name, down: false) }
     }
 
-    private func goOn() throws { if ticket != job.ticket { throw Refused("stopped: the user took over") } }
+    private func goOn() throws {
+        if ticket != job.ticket { throw Refused("stopped: the user took over") }
+        if let window = job.window {
+            let current = Reading.windows(of: AXNode(pid: job.pid), pid: job.pid)
+            guard current.count == 1, window.same(current[0]) else {
+                throw Refused(postedAt == nil ? "stale_target: the Save window changed" : "delivery_uncertain: the Save window changed after input was posted")
+            }
+        }
+    }
     private func wait(_ seconds: Double, _ met: () -> Bool) throws -> Bool {
         let end = now() + seconds
         while true {

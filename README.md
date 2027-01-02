@@ -41,7 +41,8 @@ For LiteLLM or any other gateway that speaks OpenAI's chat format, choose **Othe
 
 <table>
 <tr><td><b>Start</b></td><td><kbd>⌥</kbd> <kbd>Space</kbd>, or click the bow tie in the menu bar</td></tr>
-<tr><td><b>Talk</b></td><td>Click the microphone to set up voice. Then hold the right <kbd>⌥</kbd> key to speak</td></tr>
+<tr><td><b>Talk</b></td><td>Hold the right <kbd>⌥</kbd> key to speak. The microphone pulses while you talk. Release to see and edit the transcript. On first use, click the microphone to set up voice.</td></tr>
+<tr><td><b>Answer a confirmation</b></td><td>Click Yes or No. With the question focused, press Return for Yes or Esc for No. From another app, use the Open Hansom shortcut to focus the question.</td></tr>
 <tr><td><b>Correct a task</b></td><td>Hold the talk key while Hansom works, say the change and let go. The bar shows your words for 2 seconds, then Hansom goes on with them. Keep the pointer on the bar to take longer. Type to edit them, press Return to send them at once, or press Esc to keep the task paused.</td></tr>
 <tr><td><b>Point</b></td><td>Click the crosshair, drag around what you want to ask about, and release. Click the preview to adjust it. Type or speak your question. Choose Hansom, ChatGPT, Claude or Google AI Mode beside the preview. For a web chat, Hansom tries to fill the message box. Check the picture and question there, then press Return to send. If the site cannot accept the handoff, use Copy Image to paste it yourself. Hansom can answer from the picture or look things up in your browser. The same menu offers Google Lens and Copy Image.</td></tr>
 <tr><td><b>Pause</b></td><td>Move the mouse, click or type. When it works behind your windows: go to its app</td></tr>

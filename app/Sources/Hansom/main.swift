@@ -9,7 +9,8 @@ import SwiftUI
 //   Hansom --mcp                see Agents.swift
 
 final class App: NSObject, NSApplicationDelegate {
-    let settings = Settings()
+    let settings: Settings
+    init(settings: Settings = Settings()) { self.settings = settings }
     lazy var setup = Setup(settings: settings)
     lazy var worker = Worker(setup: setup)
     let voice = Voice()
@@ -23,6 +24,10 @@ final class App: NSObject, NSApplicationDelegate {
     var shortcuts: [Int: Shortcut] = [:]
     /// Runs out when a shortcut is held long enough to be meant for speaking.
     var holding: Timer?, closes = false
+    /// Captured on Open key-down, including a lone modifier whose tap is
+    /// recognized on release. A later question needs a new press.
+    private var openQuestion: Int?
+    private var openDown = false
     /// The one that is held while it listens.
     var talking: Shortcut?
     /// The last app in front that is not Hansom.
@@ -171,6 +176,8 @@ final class App: NSObject, NSApplicationDelegate {
             shortcutMonitors.forEach(NSEvent.removeMonitor)
             shortcutRefs.forEach { UnregisterEventHotKey($0) }
             (shortcutMonitors, shortcutRefs) = ([], [])
+            bar.model.reviewShortcut = nil
+            (openDown, openQuestion) = (false, nil)
             item.button?.toolTip = "Hansom" + (open.map { ": \($0.text)" } ?? "")
             guard !recording else { return }
             for (id, keys) in [(1, open), (2, talk == open || !state.0 ? nil : talk)] {
@@ -178,12 +185,16 @@ final class App: NSObject, NSApplicationDelegate {
                 if keys.isSingle {
                     shortcuts[id] = keys
                     if state.1 { watch(keys) }  // before that macOS would ask
+                    if id == 1, state.1 { bar.model.reviewShortcut = keys }
                     continue
                 }
                 var ref: EventHotKeyRef?
                 let error = RegisterEventHotKey(UInt32(keys.key), UInt32(keys.modifiers), EventHotKeyID(signature: 0x544E_444D, id: UInt32(id)), GetApplicationEventTarget(), 0, &ref)
                 if let ref { shortcutRefs.append(ref) }
-                if error == noErr { shortcuts[id] = keys } else {
+                if error == noErr {
+                    shortcuts[id] = keys
+                    if id == 1 { bar.model.reviewShortcut = keys }
+                } else {
                     // Do not show one that does nothing: back to the one before.
                     let before = shortcuts[id] == keys ? nil : shortcuts[id], name = id == 1 ? SettingsView.opens : SettingsView.talks
                     DispatchQueue.main.async {
@@ -207,6 +218,7 @@ final class App: NSObject, NSApplicationDelegate {
                 pressed(keys)
             } else if own {  // up, also when the left one is still down
                 if alone { released(keys) }
+                else if keys == settings.shortcut { (openDown, openQuestion) = (false, nil) }
                 (down, alone) = (false, false)
             } else if alone, talking != keys {
                 alone = false
@@ -224,17 +236,34 @@ final class App: NSObject, NSApplicationDelegate {
     /// A tap opens the bar, or closes it when it was open. Holding listens until the keys are let go.
     func pressed(_ keys: Shortcut) {
         let opens = keys == settings.shortcut
+        if opens {
+            guard !openDown else { return }
+            openDown = true
+        }
+        if opens, let request = worker.pendingQuestion {
+            openQuestion = request
+            holding?.invalidate()
+            closes = bar.focusedQuestion == request
+            if !keys.isSingle, !closes { bar.review(request) }
+            return
+        }
         closes = opens && bar.isKeyWindow
         if opens, !closes, !keys.isSingle { ask() }
         guard keys == settings.talk, voice.model == .ready, !settings.settingUp else { return }
         holding = .scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
-            guard let self else { return }
+            guard let self, keys != settings.shortcut || worker.pendingQuestion == nil else { return }
             talking = keys
             bar.hold()
         }
     }
 
     func released(_ keys: Shortcut) {
+        if keys == settings.shortcut { openDown = false }
+        if keys == settings.shortcut, let request = openQuestion {
+            openQuestion = nil
+            if closes { bar.leaveReview(request) } else if keys.isSingle { bar.review(request) }
+            return
+        }
         if talking == keys {
             talking = nil
             return bar.release()
@@ -401,6 +430,19 @@ final class App: NSObject, NSApplicationDelegate {
 
     // MARK: HANSOM_ASK
 
+    static func terminalOutput(_ phase: Worker.Phase) -> (lines: [String], code: Int32)? {
+        let line: String, cells: String?, code: Int32
+        switch phase {
+        case .answer(let text, let payload): (line, cells, code) = ("answer: " + text, payload, 0)
+        case .stopped: return (["stopped"], 1)
+        case .submitted(let text, let payload): (line, cells, code) = ("submitted: " + text, payload, 2)
+        case .problem(let text, _, let payload): (line, cells, code) = ("problem: " + text, payload, 1)
+        default: return nil
+        }
+        let payload = cells.map { "cells-base64: " + Data($0.utf8).base64EncodedString() }
+        return ([payload, line].compactMap { $0 }, code)
+    }
+
     func runTest(_ task: String) {
         func say(_ line: String) {
             print(line)
@@ -417,11 +459,10 @@ final class App: NSObject, NSApplicationDelegate {
             case .paused(let goesOn):
                 if goesOn == nil || goesOn == 3 { say("paused: " + (goesOn == nil ? "waits for Continue" : "goes on by itself")) }
                 if ProcessInfo.processInfo.environment["HANSOM_CONTINUE"] != nil { return }
-            case .answer(let text):
-                say("answer: \(text)")
-                self?.exitCode = 0
-            case .problem(let text, _): say("problem: \(text)")
-            case .stopped: say("stopped")
+            case .answer, .submitted, .problem, .stopped:
+                guard let output = Self.terminalOutput(phase) else { return }
+                output.lines.forEach(say)
+                self?.exitCode = output.code
             }
             NSApp.terminate(nil)
         }.store(in: &watching)

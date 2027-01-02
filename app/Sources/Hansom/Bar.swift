@@ -12,6 +12,9 @@ class Bar: NSPanel, NSWindowDelegate {
         var words: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
         /// The user opened the field during a task.
         @Published var opened = false
+        /// The visible question that owns the panel's keyboard.
+        @Published var reviewedQuestion: Int?
+        @Published var reviewShortcut: Shortcut?
         /// The talk key is down.
         @Published var held = false
         /// What is being said is for the task under way, and changes it by itself.
@@ -93,6 +96,12 @@ class Bar: NSPanel, NSWindowDelegate {
         Hands.clickThrough.insert(windowNumber)
         worker.overBar = { [weak self] in self.map { $0.isVisible && $0.frame.contains(NSEvent.mouseLocation) } ?? false }
         worker.composing = { [weak self] in self?.composes ?? false }
+        worker.input.questionKey = { [weak self] event in
+            guard let self, focusedQuestion != nil, let key = NSEvent(cgEvent: event),
+                  Self.isAnswerKey(key.keyCode, key.modifierFlags) else { return false }
+            let target = event.getIntegerValueField(.eventTargetUnixProcessID)
+            return target == 0 || target == getpid()
+        }
         // While it works, the pill lets Hansom's own clicks through and takes the user's.
         worker.pointed = { [weak self] byUser in
             guard let self, self.worker.phase == .working else { return }
@@ -110,6 +119,8 @@ class Bar: NSPanel, NSWindowDelegate {
         worker.ended = { [weak self] in self?.giveBack() }
         voice.$listening.sink { [weak self] in
             guard let self, $0 else { return }
+            keepEdits()  // a new recording can begin before the previous field gets focus
+            voiceTurn += 1
             (starts, typed) = (false, [])  // a Return is for one recording only
             DispatchQueue.main.async { if self.voice.listening { self.worker.prepare() } }  // the microphone first
         }.store(in: &watching)
@@ -143,14 +154,124 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// The user wants to say something about the task under way.
     func change() {
+        if worker.pendingQuestion != nil { return orderFrontRegardless() }
         worker.pause(moved: false)
         open()
+    }
+
+    private var reviewedAt = 0.0
+    private var answerPress: (key: UInt16, source: Int64, time: Double)?
+    private var mousePress: (request: Int?, time: Double)?
+    private var handlingMouse = false
+
+    private var canReview: Bool {
+        worker.pendingQuestion != nil && !worker.pointing.active &&
+            !voice.listening && !model.held && model.redirect == nil && editor?.hasMarkedText() != true
+    }
+
+    var focusedQuestion: Int? {
+        guard let request = model.reviewedQuestion, request == worker.pendingQuestion, canReview,
+              isVisible, isKeyWindow, firstResponder === self else { return nil }
+        return request
+    }
+
+    private static func isAnswerKey(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+        [36, 76, 53].contains(key) && flags.isDisjoint(with: [.command, .option, .control, .shift, .function])
+    }
+
+    func review(_ request: Int) {
+        guard canReview, request == worker.pendingQuestion, case .asking(let words) = worker.phase else { return }
+        if !isVisible {
+            place(on: .withPointer)
+            orderFrontRegardless()
+        }
+        makeKey()
+        guard isKeyWindow, makeFirstResponder(nil), firstResponder === self else { return }
+        model.opened = false  // keep any draft while the question has the keyboard
+        markReviewed(request, words)
+    }
+
+    /// A click on the question's background can give this panel the keyboard.
+    /// A selected text view, an editor, or a host permission prompt keeps its own handling.
+    private func reviewIfFocused() {
+        guard worker.host == nil, let request = worker.pendingQuestion, model.reviewedQuestion == nil, canReview,
+              isVisible, isKeyWindow, firstResponder === self, !model.opened, model.text.isEmpty,
+              !waitingForEditor, case .asking(let words) = worker.phase else { return }
+        markReviewed(request, words)
+    }
+
+    private func markReviewed(_ request: Int, _ words: String) {
+        reviewedAt = ProcessInfo.processInfo.systemUptime
+        answerPress = nil
+        model.reviewedQuestion = request
+        let choices = worker.host == nil ? "Return for Yes. Escape for No." : "Return to allow access. Escape to end the session."
+        say(words + " " + choices)
+    }
+
+    /// Give the keyboard back without discarding the draft or the task's guides.
+    func leaveReview(_ request: Int) {
+        guard model.reviewedQuestion == request else { return }
+        (model.reviewedQuestion, answerPress) = (nil, nil)
+        if isKeyWindow {
+            hideWindow(nil)
+            if worker.busy { orderFrontRegardless() }
+        }
+    }
+
+    /// Called only for keys delivered to this panel. A queued key from before
+    /// Open or a repeat from an earlier question cannot answer the new one.
+    func reviewKey(_ key: UInt16, flags: NSEvent.ModifierFlags, repeat repeating: Bool,
+                   time: Double, physical: Bool, source: Int64 = 0, released: Bool = false, edit: NSEvent? = nil) -> Bool {
+        guard let request = model.reviewedQuestion else { return false }
+        guard request == worker.pendingQuestion else { return true }
+        guard focusedQuestion == request else { return false }
+        guard Self.isAnswerKey(key, flags) else {
+            answerPress = nil
+            if [36, 76, 53].contains(key) { return true } // still holding Open's modifier
+            if !released {
+                // Only an existing task draft resumes here. A dead key can have no characters yet.
+                if worker.host == nil, !model.words.isEmpty, let edit,
+                   flags.isDisjoint(with: [.command, .control, .function]), let text = edit.characters,
+                   text.rangeOfCharacter(from: .controlCharacters) == nil {
+                    (model.reviewedQuestion, model.opened) = (nil, true)
+                    waitingForEditor = true
+                    typed.append(edit)
+                    typeHere()
+                    return true
+                }
+                leaveReview(request)
+            }
+            return false
+        }
+        guard time > reviewedAt else { return true }
+        if !released {
+            if physical, !repeating {
+                answerPress = answerPress == nil ? (key, source, time) : nil
+            }
+            return true
+        }
+        // Keep focus through the key-up so a held Return cannot type in the
+        // editor or immediately stop a newly approved host session there.
+        guard let press = answerPress, press.key == key, press.source == source else { return true }
+        answerPress = nil
+        worker.answer(key != 53, for: request, beganAt: press.time)
+        if request != worker.pendingQuestion { leaveReview(request) }
+        return true
+    }
+
+    /// An accessibility activation can arrive directly, without a mouse gesture.
+    func answerButton(_ yes: Bool, for request: Int) {
+        if handlingMouse {
+            guard let press = mousePress, press.request == request else { return }
+            worker.answer(yes, for: request, beganAt: press.time)
+        } else { worker.answer(yes, for: request) }
     }
 
     /// What the user types into now.
     private var editor: Field.Words? { firstResponder as? Field.Words }
 
     func typeHere() {
+        defer { replayEdits() }
         host.layoutSubtreeIfNeeded()
         guard editor == nil else { return }
         func field(_ v: NSView) -> Field.Words? { v as? Field.Words ?? v.subviews.lazy.compactMap(field).first }
@@ -198,7 +319,9 @@ class Bar: NSPanel, NSWindowDelegate {
         worker.pointing.clear()
         guard !worker.busy else { return }
         if !worker.show(session) { finish() }
-        if session.tasks.last!.end != .finished, model.words.isEmpty { model.text = session.tasks.last!.title }
+        if let latest = session.tasks.last, [.problem, .stopped].contains(latest.end), model.words.isEmpty {
+            model.text = latest.title
+        }
         (hiddenAt, model.asksWhy) = (Date(), false)
         list(false)
         open()
@@ -370,10 +493,26 @@ class Bar: NSPanel, NSWindowDelegate {
     override func performClose(_ sender: Any?) { leaveForGood() }
     override func validateMenuItem(_ item: NSMenuItem) -> Bool { item.action == #selector(performClose) || super.validateMenuItem(item) }
 
-    /// The whole answer, as plain text.
+    var cells: String? {
+        switch worker.phase {
+        case .answer(let text, let cells): cells ?? Answer.cells(text)
+        case .submitted(_, let cells), .problem(_, _, let cells): cells
+        default: nil
+        }
+    }
+
+    /// Copy the cell data only while its result is displayed.
+    func copyCells(to board: NSPasteboard = .general) {
+        if let cells { copyText(cells, to: board) }
+    }
+
     func copy(_ answer: String, to board: NSPasteboard = .general) {
+        copyText(Answer.plain(answer), to: board)
+    }
+
+    private func copyText(_ text: String, to board: NSPasteboard) {
         board.clearContents()
-        board.setString(Answer.plain(answer), forType: .string)
+        board.setString(text, forType: .string)
         model.copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [model] in model.copied = false }
     }
@@ -493,8 +632,8 @@ class Bar: NSPanel, NSWindowDelegate {
     func send() {
         calm()
         if worker.pointing.armed || worker.pointing.choosing { return }
+        if voice.listening { return heard(start: true) }
         if worker.pointing.item != nil {
-            if voice.listening { return heard(start: true) }
             guard worker.pointing.pending == nil, !worker.pointing.preparing else { return }
             finishChoosing()
             if worker.pointing.mode == .task {
@@ -509,7 +648,7 @@ class Bar: NSPanel, NSWindowDelegate {
                 let question = input
                 if isKeyWindow {
                     // Give the browser keyboard focus and keep the selection in the bar.
-                    super.orderOut(nil)
+                    hideWindow(nil)
                     orderFrontRegardless()
                 }
                 worker.pointing.searchImage(with: worker.pointing.destination, question: question)
@@ -535,8 +674,10 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// A request that never got going is in the field again, unless something else is there.
     private func giveBack() {
-        if case .answer = worker.phase { sent = "" }
-        if worker.began { sent = "" }
+        switch worker.phase {
+        case .answer, .submitted: sent = ""
+        default: if worker.began { sent = "" }
+        }
         if worker.agent == nil, model.words.isEmpty { model.text = sent }
     }
 
@@ -544,8 +685,11 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// Return came while the last words were still being read.
     private var starts = false
+    /// Queued keys belong to this recording even if another one starts before the editor appears.
+    private var voiceTurn = 0
     /// What was typed meanwhile, for the field.
     private var typed: [NSEvent] = []
+    private var waitingForEditor = false
     /// What was heard last: until it is edited, the bar keeps the height it had.
     private var said = ""
 
@@ -556,7 +700,8 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// The talk key went down. The keyboard stays with the app until it is let go.
     func hold() {
-        if worker.pointing.armed || worker.pointing.mode == .search { return }
+        if worker.host != nil, worker.pendingQuestion != nil { return }
+        guard !voice.listening, !worker.pointing.armed, worker.pointing.mode != .search else { return }
         let more = model.redirect?.left != nil  // one more sentence, before the first was sent
         calm()
         worker.pause(moved: false)
@@ -572,7 +717,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// And up.
     func release() {
-        if !model.held, worker.pointing.armed || worker.pointing.mode == .search { return }
+        guard model.held else { return }
         letUp()
         if isVisible, worker.phase != .working, !worker.pointing.armed { open() }  // now the keyboard is the bar's: Return may come before the last word
         if voice.listening { heard(start: false) } else { calm() }
@@ -615,29 +760,57 @@ class Bar: NSPanel, NSWindowDelegate {
     /// What was heard goes after what was typed; `start`: and it starts at once.
     func heard(start: Bool) {
         starts = start || starts
-        Task { @MainActor in
-            guard let words = await voice.finish() else { return }  // called off meanwhile, or by the other call
+        let turn = voiceTurn
+        voice.finish { [self] words in
+            guard turn == voiceTurn else { return }
             let start = starts
             starts = false
-            let keys = typed
-            (input, typed) = (with(words), [])
+            if voice.problem != nil { typed.removeAll(where: submits) }
+            input = with(words)
             said = input
-            if start, !words.isEmpty, keys.isEmpty { return send() }  // with something typed since, the user sees it first
+            if start, !words.isEmpty, typed.isEmpty { return send() }  // with something typed since, the user sees it first
             if model.redirect != nil {
-                if Redirect.counts(words), keys.isEmpty { model.redirect?.words = model.text } else {
+                if Redirect.counts(words), typed.isEmpty { model.redirect?.words = model.text } else {
                     calm()
-                    model.unheard = words.isEmpty && keys.isEmpty
+                    model.unheard = words.isEmpty && typed.isEmpty
                 }
             }
-            guard isKeyWindow else { return calm() }
+            waitingForEditor = true
+            guard isKeyWindow else { keepEdits(); return calm() }
             open()
             // The field can get the words a moment later: a letter before that would replace them.
-            for _ in 0..<50 where editor?.string != input { try? await Task.sleep(for: .milliseconds(10)) }
-            guard isKeyWindow else { return }
-            editor?.moveToEndOfDocument(nil)
-            for key in keys { sendEvent(key) }
+            for _ in 0..<50 where turn == voiceTurn && waitingForEditor && editor?.string != input {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            guard turn == voiceTurn else { return }
+            replayEdits()
             if model.redirect?.words != nil { count() }
         }
+    }
+
+    private func replayEdits() {
+        guard waitingForEditor, isKeyWindow, let editor, editor.string == input else { return }
+        let keys = typed
+        (typed, waitingForEditor) = ([], false)
+        editor.moveToEndOfDocument(nil)
+        for key in keys { sendEvent(key) }
+    }
+
+    private func submits(_ key: NSEvent) -> Bool {
+        [36, 76].contains(key.keyCode) && key.modifierFlags.isDisjoint(with: [.shift, .option])
+    }
+
+    /// Apply edits in the draft after decoding if its field has lost the keyboard.
+    private func keepEdits() {
+        guard waitingForEditor else { return }
+        waitingForEditor = false
+        guard !typed.isEmpty else { return }
+        let draft = NSTextView(frame: .zero)
+        draft.isRichText = false
+        draft.string = input
+        draft.moveToEndOfDocument(nil)
+        draft.interpretKeyEvents(typed.filter { !submits($0) })
+        (input, typed) = (draft.string, [])
     }
 
     /// What was typed, then what was said.
@@ -652,8 +825,10 @@ class Bar: NSPanel, NSWindowDelegate {
     /// The user went elsewhere: what was said stays, and nothing starts.
     private func keepSpoken() {
         calm()
+        starts = false
+        typed.removeAll(where: submits)
+        keepEdits()
         if voice.listening { heard(start: false) }
-        (starts, typed) = (false, [])
     }
 
     override func orderOut(_ sender: Any?) {
@@ -664,10 +839,16 @@ class Bar: NSPanel, NSWindowDelegate {
         if voice.problem != nil { voice.problem = nil }
         point(at: nil)
         if !model.earlier.isEmpty || model.deletionProblem != nil { list(false) }
-        super.orderOut(sender)
+        hideWindow(sender)
     }
 
+    func hideWindow(_ sender: Any?) { super.orderOut(sender) }
+
     private func changed() {
+        if let request = model.reviewedQuestion, request != worker.pendingQuestion || !canReview {
+            if !voice.listening, !worker.pointing.active { leaveReview(request) }
+            else { model.reviewedQuestion = nil }
+        }
         if picker.active, !worker.pointing.choosing { picker.hide() }
         if worker.pointing.active || voice.listening || !model.words.isEmpty, model.sure != nil { model.sure = nil }  // the list is away
         // A modifier let go before the first step would start it again in the middle of a sentence.
@@ -697,7 +878,8 @@ class Bar: NSPanel, NSWindowDelegate {
         if worker.agent != nil, !worker.busy, before != was { return orderOut(nil) }  // the answer is for the agent
         place(on: shownOn ?? .withPointer)
         if !isVisible { orderFrontRegardless() }
-        if isKeyWindow, firstResponder === self { typeHere() }  // a pill has no field
+        if was != before { reviewIfFocused() }
+        if isKeyWindow, firstResponder === self, model.reviewedQuestion == nil { typeHere() }  // a pill has no field
         editor.map { $0.scrollRangeToVisible($0.selectedRange()) }  // pasted while the field was lower
     }
 
@@ -731,8 +913,8 @@ class Bar: NSPanel, NSWindowDelegate {
         tallest = free.height * 0.6
         host.layoutSubtreeIfNeeded()
         var size = host.fittingSize
-        // The words so far can lose a line again, and so can the last ones.
-        if isVisible, frame.width == size.width, voice.listening ? !voice.heard.isEmpty : !said.isEmpty && model.text == said { size.height = max(size.height, frame.height) }
+        // Keep the final draft at its height until it is edited.
+        if isVisible, frame.width == size.width, !voice.listening, !said.isEmpty, model.text == said { size.height = max(size.height, frame.height) }
         let x = min(max(free.midX + offset.x - size.width / 2, most.minX), most.maxX - size.width)
         let y = min(max(offset.y > 0 ? free.minY + offset.y : free.maxY + offset.y - size.height, most.minY), most.maxY - size.height)
         let to = NSRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
@@ -779,6 +961,20 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// It can be dragged by all of it but a text, which is there to be selected.
     private func mouse(_ e: NSEvent) {
+        if e.type == .leftMouseDown {
+            mousePress = (worker.pendingQuestion, e.timestamp)
+        }
+        handlingMouse = true
+        defer {
+            handlingMouse = false
+            if e.type == .leftMouseUp {
+                if !held, let request = mousePress?.request, request == worker.pendingQuestion {
+                    if model.reviewedQuestion != nil, firstResponder !== self { model.reviewedQuestion = nil }
+                    reviewIfFocused()
+                }
+                mousePress = nil
+            }
+        }
         if e.type == .leftMouseDown {
             let hit = contentView?.hitTest(e.locationInWindow), text = (hit as? NSText)?.string
             (held, grip) = (false, hit is NSScroller || text?.isEmpty == false ? nil : gripped(at: pointer(), field: text != nil))
@@ -847,6 +1043,7 @@ class Bar: NSPanel, NSWindowDelegate {
 
     /// An empty bar goes away when the user goes elsewhere, or is a pill again; what they typed or said is kept.
     func windowDidResignKey(_ n: Notification) {
+        if model.reviewedQuestion != nil { model.reviewedQuestion = nil }
         guard !picker.givingBack else { return }
         leftAt = Date()
         keepSpoken()
@@ -863,7 +1060,16 @@ class Bar: NSPanel, NSWindowDelegate {
 
     override func sendEvent(_ e: NSEvent) {
         // What Hansom posts itself never answers its own question.
-        if [.keyDown, .leftMouseDown, .leftMouseUp].contains(e.type), e.cgEvent?.getIntegerValueField(.eventSourceUserData) == Hands.tag { return }
+        if [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp].contains(e.type), e.cgEvent?.getIntegerValueField(.eventSourceUserData) == Hands.tag { return }
+        if [.flagsChanged, .leftMouseDown, .rightMouseDown].contains(e.type) { answerPress = nil }
+        if [.keyDown, .keyUp].contains(e.type), model.reviewedQuestion != nil {
+            guard e.windowNumber == windowNumber, let cg = e.cgEvent else { return }
+            let released = e.type == .keyUp
+            let source = cg.getIntegerValueField(.eventSourceUnixProcessID)
+            let physical = source == 0 || (!released && CGEventSource.keyState(.hidSystemState, key: e.keyCode))
+            if reviewKey(e.keyCode, flags: e.modifierFlags, repeat: !released && e.isARepeat,
+                         time: e.timestamp, physical: physical, source: source, released: released, edit: e) { return }
+        }
         // Whatever the user does now, they decide: Return and Send still send.
         if [.keyDown, .leftMouseDown, .rightMouseDown].contains(e.type) { calm() }
         // The second click on Stop is not for the New Task that has come there.
@@ -872,6 +1078,10 @@ class Bar: NSPanel, NSWindowDelegate {
         if e.type == .leftMouseDown, e.clickCount > 1, lists { return }
         if [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(e.type) { return mouse(e) }
         guard e.type == .keyDown else { return super.sendEvent(e) }
+        if waitingForEditor, e.keyCode != 53 {
+            typed.append(e)
+            return replayEdits()
+        }
         if listKey(e) { return }
         let enter = [36, 76].contains(e.keyCode), more = enter && !e.modifierFlags.isDisjoint(with: [.shift, .option])
         if worker.pointing.armed, enter && !more { return send() }
@@ -909,7 +1119,7 @@ struct BarView: View {
         switch worker.phase {
         case .working: pill
         case .paused(let goesOn) where !model.opened: paused(goesOn)
-        case .answer where model.folded, .problem where model.folded, .stopped where model.folded: folded
+        case .answer where model.folded, .submitted where model.folded, .problem where model.folded, .stopped where model.folded: folded
         default: full
         }
     }
@@ -975,7 +1185,7 @@ struct BarView: View {
     /// The first line of the answer.
     private var line: String {
         let all: String = switch worker.phase {
-        case .answer(let text), .problem(let text, _): text
+        case .answer(let text, _), .submitted(let text, _), .problem(let text, _, _): text
         default: worker.earlier ?? ""
         }
         return Answer.plain(all).split(separator: "\n").first.map(String.init) ?? ""
@@ -1074,8 +1284,7 @@ struct BarView: View {
                             icon("scope", "Pick on Screen", bar.armPoint)
                                 .accessibilityHint("Draw a rectangle around what you want to ask about or find.")
                         }
-                        // The same while it listens: only the words and the ripples tell.
-                        if voice.listening { icon("mic", "Stop Listening") { bar.heard(start: false) } } else if !search, voice.model == .ready { icon("mic", "Speak", bar.listen) } else if !worker.pointing.active, worker.phase == .idle, !sends {
+                        if voice.listening { icon("mic", "Stop Listening") { bar.heard(start: false) }.disabled(voice.transcribing) } else if !search, voice.model == .ready { icon("mic", "Speak", bar.listen) } else if !worker.pointing.active, worker.phase == .idle, !sends {
                             icon("mic", "Set Up Voice…") { bar.settings(.voice) }
                         }
                         if worker.pointing.item != nil {
@@ -1173,7 +1382,7 @@ struct BarView: View {
     /// There is something to read before the next words.
     private var replies: Bool {
         switch worker.phase {
-        case .answer, .problem: true
+        case .answer, .submitted, .problem: true
         case .stopped: worker.earlier != nil
         default: false
         }
@@ -1187,9 +1396,9 @@ struct BarView: View {
 
     /// While the user speaks, where they would type.
     private var words: some View {
-        let all = bar.with(voice.heard)
+        let status = voice.transcribing ? "Transcribing…" : voice.hears ? "Listening…" : "Starting microphone…"
         return Fits(most: Self.lines, end: true) {
-            Text(all.isEmpty ? "Listening…" : all).font(.system(size: 18)).foregroundStyle(all.isEmpty ? Color.hint : Color(nsColor: .textColor))
+            Text(bar.input.isEmpty ? status : bar.input).font(.system(size: 18)).foregroundStyle(bar.input.isEmpty ? Color.hint : Color(nsColor: .textColor))
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(idealWidth: Field.ideal).offset(y: -0.5).padding(.vertical, 1).contentShape(Rectangle()).onTapGesture {
             bar.makeKey()
@@ -1213,7 +1422,7 @@ struct BarView: View {
         }
     }
     private var search: Bool { worker.pointing.item != nil && worker.pointing.mode == .search }
-    private var sends: Bool { !isPaused && !(bar.inputWords + voice.heard).isEmpty }
+    private var sends: Bool { !isPaused && (voice.listening || !bar.inputWords.isEmpty) }
     private var isPaused: Bool { if case .paused = worker.phase { true } else { false } }
 
     private var finished: Bool { !worker.busy && worker.phase != .idle }
@@ -1235,7 +1444,7 @@ struct BarView: View {
             if worker.startsFreshFromHistory { return "New task. This answer stays on your Mac." }
             return worker.goesOn ? "Ask a follow-up" : "What should I do on your Mac?"
         case .problem: return "Ask again, or something else"
-        case .stopped: return "What next?"
+        case .submitted, .stopped: return "What next?"
         default: return "Add or change something"
         }
     }
@@ -1250,14 +1459,30 @@ struct BarView: View {
                 Button("Stop", action: worker.stop).buttonStyle(Filled(quiet: true))
             }
         case .asking(let words):
-            asks(words) {
-                Button("No") { worker.answer(false) }.buttonStyle(Filled(quiet: true))
-                Button("Yes") { worker.answer(true) }.buttonStyle(Filled(quiet: true))  // never the one to press without reading
+            if let request = worker.pendingQuestion {
+                let reviewing = model.reviewedQuestion == request
+                let no = worker.host == nil ? "No" : "End Session"
+                let yes = worker.host == nil ? "Yes" : "Allow Access"
+                asks(words) {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Button(reviewing ? no + "  Esc" : no) { bar.answerButton(false, for: request) }.buttonStyle(Filled(quiet: true))
+                            Button(reviewing ? yes + "  ↩" : yes) { bar.answerButton(true, for: request) }.buttonStyle(Filled(quiet: true))
+                        }
+                        if !reviewing, let keys = model.reviewShortcut {
+                            Text("Review \(keys.text)").font(.caption).foregroundStyle(.secondary)
+                                .accessibilityLabel("Review question with \(keys.text)")
+                        }
+                    }
+                }
             }
-        case .answer(let text):
+        case .answer(let text, _):
             answer(text)
-        case .problem(let text, let fix):
+        case .submitted(let text, let cells):
+            row(text) { if cells != nil { copyCells } }
+        case .problem(let text, let fix, let cells):
             row(text) {
+                if cells != nil { copyCells }
                 if worker.earlier != nil { Button("Last Answer", action: worker.showLast).buttonStyle(Filled(quiet: true)) }
                 solve(fix)
             }
@@ -1271,17 +1496,21 @@ struct BarView: View {
         return model.unheard ? "Paused. Nothing was heard." : Status.paused(worker.doing)
     }
 
+    private var copyCells: some View {
+        Button(model.copied ? "Copied" : "Copy cells") { bar.copyCells() }
+            .buttonStyle(Filled(quiet: true, small: true))
+            .help("Copy the cells for you to paste into your spreadsheet.")
+    }
+
     private func answer(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Answer(text: text, most: bar.tallest)
             Group {
-                if case .answer = worker.phase, Answer.cells(text) != nil {
+                if case .answer = worker.phase, bar.cells != nil {
                     HStack {
                         Text("Paste into your spreadsheet.")
                         Spacer(minLength: 4)
-                        Button(model.copied ? "Copied" : "Copy cells") { bar.copy(text) }
-                            .buttonStyle(Filled(quiet: true, small: true))
-                            .help("Copy the cells for you to paste into your spreadsheet.")
+                        copyCells
                     }
                 } else if case .answer = worker.phase, model.asksWhy {
                     ViewThatFits(in: .horizontal) {

@@ -172,12 +172,12 @@ private final class PilotClient {
         guard let image = rep.cgImage else { throw PilotError("Cannot inspect the fixture bar.") }
         let recognize = VNRecognizeTextRequest()
         try VNImageRequestHandler(cgImage: image).perform([recognize])
-        guard let at = recognize.results?.first(where: { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces) == "Yes" })?.boundingBox else {
-            throw PilotError("Could not locate the rendered Yes text inside the fixture bar.")
+        guard let at = recognize.results?.first(where: { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces) == "Allow Access" })?.boundingBox else {
+            throw PilotError("Could not locate the rendered Allow Access text inside the fixture bar.")
         }
         let point = CGPoint(x: at.midX * host.bounds.width, y: (host.isFlipped ? 1 - at.midY : at.midY) * host.bounds.height)
         try localClick(host.convert(point, to: nil), in: bar)
-        _ = try await until("Rendered Yes did not approve the session.") { worker.phase == .working ? true : nil }
+        _ = try await until("Rendered Allow Access did not approve the session.") { worker.phase == .working ? true : nil }
     }
     func useHostPanel() async throws {
         hostPanel.makeKeyAndOrderFront(nil)
@@ -204,11 +204,12 @@ private final class PilotClient {
         guard case .asking(let question) = worker.phase, question.contains(session.code), question.contains(window.title), started.contains(session.id.uuidString) else {
             throw PilotError("Window and matching code were missing from the approval.")
         }
+        let request = try #require(worker.pendingQuestion)
         let id = session.id.uuidString
         _ = try await outsider.call("host_observe", ["session": id], expectError: true)
         _ = try await client.call("host_act", ["session": id, "target": UUID().uuidString, "action": "replace_selection", "text": "unexpected"], expectError: true)
         try await Task.sleep(for: .milliseconds(600))
-        if handoff { try await approveInBar() } else { worker.answer(true) }
+        if handoff { try await approveInBar() } else { worker.answer(true, for: request) }
         func observe() async throws -> [String: Any] {
             let response = try await client.call("host_observe", ["session": id])
             let object = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: [[String: Any]]]

@@ -1,16 +1,13 @@
 import AppKit
+import AVFoundation
 import Testing
 @testable import Hansom
 
 /// A bar that believes it is on the screen, and never is.
 final class HiddenBar: Bar {
     private var shown = false
-    /// As on the screen, one window at a time has the keyboard.
-    private static weak var keyed: HiddenBar?
-    private var key: Bool {
-        get { Self.keyed === self }
-        set { Self.keyed = newValue ? self : nil }
-    }
+    /// Each fixture has its own desktop. A different test cannot take its keyboard.
+    private var key = false
     override var isVisible: Bool { shown }
     override var isKeyWindow: Bool { key }
     override func orderFrontRegardless() { shown = true }
@@ -20,8 +17,10 @@ final class HiddenBar: Bar {
         super.orderFrontRegardless()
     }
     override func makeKey() { key = shown && canBecomeKey }
-    override func orderOut(_ sender: Any?) {
-        super.orderOut(sender)
+    var delaysEditor = false
+    override func typeHere() { if !delaysEditor { super.typeHere() } }
+    override func hideWindow(_ sender: Any?) {
+        super.hideWindow(sender)
         shown = false
         clickElsewhere()
     }
@@ -35,16 +34,25 @@ final class HiddenBar: Bar {
 /// Hears what the test says.
 final class FakeVoice: Voice {
     var says = "", slow = 0.0
-    private var turn = 0
-    override func listen() { (turn, heard, listening) = (turn + 1, "", true) }
-    override func cancel() { (turn, heard, listening) = (turn + 1, "", false) }
-    @MainActor override func finish() async -> String? {
-        guard listening else { return nil }
-        let mine = turn
-        try? await Task.sleep(for: .seconds(slow))
-        guard mine == turn else { return nil }
-        cancel()
-        return says
+    private(set) var decodes = 0
+    var fails = false
+    override func listen() {
+        guard !listening else { return }
+        let sound = Sound()
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000)!
+        buffer.frameLength = 8000
+        buffer.floatChannelData![0].initialize(repeating: 0, count: 8000)
+        _ = sound.add(buffer)
+        record(sound) { [self] _ in
+            let (words, failure, delay) = await MainActor.run {
+                decodes += 1
+                return (says, fails, slow)
+            }
+            if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+            if failure { throw CocoaError(.fileReadUnknown) }
+            return words
+        }
     }
 }
 
@@ -130,6 +138,52 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         let rich = "**Report**\n[Source](https://example.org)"
         #expect(Answer.cells(rich) == nil && Answer.cells("```tsv\n```") == nil)
         #expect(Answer.plain(rich) == "Report\nSource (https://example.org)")
+    }
+
+    @Test func completedReceiptWithExplicitCellsKeepsBoth() throws {
+        let desk = Desk(), board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let text = "Report ready.", cells = "A\t_e\u{301}_\r\n\r\n  "
+        desk.worker.phase = .working
+        desk.worker.harness.got(["type": "end", "ok": true, "text": text, "cells": cells])
+        #expect(desk.worker.phase == .answer(text, cells: cells))
+        let output = try #require(App.terminalOutput(desk.worker.phase))
+        #expect(output.code == 0 && output.lines == ["cells-base64: " + Data(cells.utf8).base64EncodedString(), "answer: " + text])
+        desk.end("Later problem", ok: false)
+        desk.worker.showLast()
+        desk.bar.copyCells(to: board)
+        #expect(desk.worker.phase == .answer(text, cells: cells))
+        #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
+        desk.end("Another answer")
+        #expect(desk.bar.cells == nil)
+    }
+
+    @Test(arguments: [false, true]) func partialResultKeepsItsReceiptAndExactCells(submitted: Bool) throws {
+        let desk = Desk(), board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        desk.end("Previous answer")
+        desk.worker.phase = .working
+        let receipt = "South save unverified.", cells = "\t_e\u{301}_\r\n\r\n  "
+        var event: [String: Any] = ["type": "end", "ok": false, "text": receipt, "cells": cells]
+        if submitted { event["outcome"] = "submitted" }
+        desk.worker.harness.got(event)
+        let phase = desk.worker.phase
+        switch phase {
+        case .submitted(let text, _): #expect(submitted && text == receipt)
+        case .problem(let text, _, _): #expect(!submitted && text == receipt)
+        default: Issue.record("Expected the terminal receipt")
+        }
+        #expect(Usage.Task.End(phase) == (submitted ? .submitted : .problem))
+        desk.bar.copyCells(to: board)
+        #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
+        let output = try #require(App.terminalOutput(phase)), lines = output.lines
+        #expect(output.code == (submitted ? 2 : 1))
+        #expect(lines.count == 2 && lines.last == (submitted ? "submitted: " : "problem: ") + receipt)
+        let prefix = "cells-base64: ", encoded = try #require(lines.first)
+        #expect(encoded.hasPrefix(prefix) && Data(base64Encoded: String(encoded.dropFirst(prefix.count))) == Data(cells.utf8))
+        #expect(App.terminalOutput(.problem(receipt))?.lines == ["problem: South save unverified."])
+        desk.worker.showLast()
+        #expect(desk.bar.cells == nil && desk.worker.phase == .answer("Previous answer"))
     }
 
     @Test func anAnswerCanBeSeenAgain() async throws {
@@ -395,15 +449,18 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.press(36, [], "\r")
         desk.bar.clickElsewhere()
         desk.bar.open()
-        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon" })
-        #expect(desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon" && desk.worker.phase == .idle)
+        try await desk.settle(until: { desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon0" })
+        #expect(desk.bar.model.text == "a flat in Lisbon in Lisbon in Lisbon0" && desk.worker.phase == .idle)
         // A letter, then Send: the letter is there, and nothing has started without it.
+        desk.voice.says = "near transit"
         desk.bar.listen()
-        desk.press(29, [], "0")
+        desk.press(7, [], "x")
         desk.bar.heard(start: true)
-        try await desk.settle(until: { desk.bar.model.text.hasSuffix("in Lisbon0") })
-        #expect(desk.bar.model.text.hasSuffix("in Lisbon0") && desk.worker.phase == .idle)
+        let edited = "a flat in Lisbon in Lisbon in Lisbon0 near transitx"
+        try await desk.settle(until: { !desk.voice.listening && desk.bar.input == edited })
+        #expect(desk.bar.input == edited && desk.worker.phase == .idle)
         // A letter, then Return: both, in this order.
+        desk.voice.says = "in Lisbon"
         desk.bar.listen()
         desk.press(29, [], "1")
         desk.press(36, [], "\r")
@@ -413,6 +470,111 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         desk.voice.problem = "No microphone was found."
         desk.bar.leave()
         #expect(desk.voice.problem == nil)
+    }
+
+    @Test func releaseDecodesOnceAndLeavesAnEditableDraft() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.type("Find")
+        desk.voice.says = "a quiet street"
+        desk.voice.slow = 0.05
+        desk.bar.hold()
+        try await desk.settle(0.35)
+        #expect(desk.voice.decodes == 0 && desk.bar.input == "Find")
+        desk.bar.release()
+        desk.bar.heard(start: false)
+        #expect(desk.voice.transcribing)
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.voice.decodes == 1 && desk.bar.input == "Find a quiet street")
+        #expect(desk.worker.phase == .idle && desk.editor != nil)
+    }
+
+    @Test(arguments: [true, false]) func leavingDuringDictationKeepsEditsAndCancelsSend(afterDecode: Bool) async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.type("Find")
+        desk.voice.says = "red"
+        desk.voice.slow = 0.05
+        desk.bar.listen()
+        desk.bar.delaysEditor = true
+        desk.bar.makeFirstResponder(nil)
+        desk.press(7, [], "x")
+        desk.press(51, [], "\u{7f}")
+        desk.press(36, .shift, "\r")
+        desk.press(14, [], "é")
+        desk.press(36, [], "\r")
+        desk.bar.heard(start: true)
+        if afterDecode {
+            try await desk.settle(until: { desk.bar.input == "Find red" })
+            #expect(desk.bar.input == "Find red")
+            desk.press(11, [], "b")
+            desk.bar.orderOut(nil)
+        } else { desk.bar.clickElsewhere() }
+        let expected = afterDecode ? "Find red\néb" : "Find red\né"
+        try await desk.settle(until: { desk.bar.input == expected })
+        #expect(desk.bar.input == expected && desk.worker.phase == .idle)
+        #expect(!desk.bar.isKeyWindow && !desk.bar.isVisible && desk.voice.decodes == 1)
+        desk.bar.delaysEditor = false
+        desk.bar.open()
+        try await desk.settle()
+        #expect(desk.editor?.string == expected)
+    }
+
+    @Test func theFirstEditAfterDecodeWaitsForTheField() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.voice.says = "Find red"
+        desk.bar.delaysEditor = true
+        desk.bar.makeFirstResponder(nil)
+        desk.bar.hold()
+        desk.bar.release()
+        try await desk.settle(until: { !desk.voice.listening && desk.bar.input == "Find red" })
+        #expect(desk.editor == nil)
+        desk.press(7, [], "x")
+        try await desk.settle(0.6)  // AppKit still hasn't attached the field.
+        desk.press(11, [], "b")
+        desk.bar.delaysEditor = false
+        desk.bar.typeHere()
+        try await desk.settle(until: { desk.bar.input == "Find redxb" })
+        #expect(desk.editor?.string == "Find redxb" && desk.bar.input == "Find redxb")
+        #expect(desk.voice.decodes == 1 && desk.worker.phase == .idle)
+    }
+
+    @Test func failedDecodePreservesTheDraftAndDoesNotSend() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.type("Existing draft")
+        desk.voice.fails = true
+        desk.bar.listen()
+        desk.bar.send()
+        desk.bar.heard(start: true)
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.voice.decodes == 1 && desk.voice.problem != nil)
+        #expect(desk.bar.input == "Existing draft" && desk.worker.phase == .idle)
+
+        desk.voice.slow = 0.04
+        desk.bar.listen()
+        desk.press(29, [], "0")
+        desk.press(36, [], "\r")
+        try await desk.settle(until: { desk.bar.input.hasSuffix("0") })
+        #expect(desk.bar.input == "Existing draft0" && desk.worker.phase == .idle)
+    }
+
+    @Test func cancelledDecodeCannotOverwriteTheNextRecording() async throws {
+        let desk = Desk()
+        desk.bar.open()
+        desk.voice.says = "old task"
+        desk.voice.slow = 0.3
+        desk.bar.listen()
+        desk.bar.send()
+        try await desk.settle(until: { desk.voice.decodes == 1 })
+        desk.bar.drop()
+        desk.voice.says = "new task"
+        desk.voice.slow = 0
+        desk.bar.hold()
+        desk.bar.release()
+        try await desk.settle(until: { !desk.voice.listening })
+        #expect(desk.voice.decodes == 2 && desk.bar.input == "new task" && desk.worker.phase == .idle)
     }
 
     @Test func aClickMeantForStopStartsNothing() {
@@ -439,10 +601,10 @@ private enum Way: CaseIterable { case esc, shortcut, commandW, elsewhere }
         try await measure("empty")
         desk.voice.listen()
         try await measure("held")
-        desk.voice.heard = "Find a quiet"
-        try await measure("words")
-        desk.voice.heard = "Find a quiet flat in this one"
-        try await measure("more words")
+        desk.voice.hears = true
+        desk.voice.level.now = 0.8
+        try await measure("loud")
+        #expect(desk.voice.decodes == 0 && desk.bar.model.text.isEmpty)
         desk.bar.model.held = false
         desk.bar.open()
         desk.bar.heard(start: false)
@@ -846,4 +1008,43 @@ extension BarTests {
             }
         }
     }
+}
+
+@MainActor @Test(arguments: [false, true]) func mixedReceiptHistoryKeepsCellsOnlyInMemory(submitted: Bool) throws {
+    let desk = Desk(), worker = desk.worker, logs = worker.harness.logs, usage = Usage(logs)
+    defer { try? FileManager.default.removeItem(at: logs) }
+    try FileManager.default.createDirectory(at: usage.runs, withIntermediateDirectories: true)
+    let receipt = "Pressed Save for SecretValue. Storage is unverified."
+    let saved = "Pressed Save for [typed 11 chars]. Storage is unverified."
+    let cells = "\tSecretValue\r\n\r\ne\u{301}  ", log = "receipt.jsonl"
+    let message = String(decoding: try JSONSerialization.data(withJSONObject: [["role": "assistant", "parts": [["type": "text", "content": saved]]]]), as: UTF8.self)
+    let span: [String: Any] = ["name": "invoke_agent Hansom", "attributes": [["key": "gen_ai.output.messages", "value": ["stringValue": message]]]]
+    try JSONSerialization.data(withJSONObject: ["resourceSpans": [["scopeSpans": [["spans": [span]]]]]]).write(to: usage.runs.appendingPathComponent(log))
+
+    worker.phase = .working
+    worker.record = Usage.Task(at: Date(), settings: worker.setup.settings)
+    var event: [String: Any] = ["type": "end", "ok": false, "text": receipt, "cells": cells,
+                                "used": ["text": "Save and return cells", "tokens": [1, 1, 0, 0], "log": log] as [String: Any]]
+    if submitted { event["outcome"] = "submitted" }
+    worker.harness.got(event)
+    desk.bar.leaveForGood()
+    let session = try #require(worker.recent(1).first)
+    #expect(session.tasks.last?.hadCells == true && session.tasks.last?.end == (submitted ? .submitted : .problem))
+    desk.bar.open(session)
+    #expect(worker.phase == (submitted ? .submitted(saved, cells: cells) : .problem(saved, cells: cells)))
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    desk.bar.copyCells(to: board)
+    #expect(board.string(forType: .string)?.utf8.elementsEqual(cells.utf8) == true)
+
+    let reopened = Worker(setup: worker.setup, harness: Harness(logs: logs))
+    #expect(reopened.show(try #require(reopened.recent(1).first)))
+    let afterRestart = saved + "\n\nThe cells were not saved in history."
+    #expect(reopened.phase == (submitted ? .submitted(afterRestart) : .problem(afterRestart)))
+    #expect(!reopened.goesOn && reopened.before.isEmpty)
+    for file in [usage.file, usage.runs.appendingPathComponent(log)] {
+        #expect(!(try String(contentsOf: file, encoding: .utf8)).contains("SecretValue"))
+    }
+    #expect(try worker.delete(session.removal))
+    #expect(worker.recent(1).isEmpty && !worker.show(session))
 }

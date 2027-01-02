@@ -18,7 +18,15 @@
 | ⚪ | TextEdit | Ask an assistant to replace selected text | Scripted edit tests passed. A live-model run is still unverified. |
 | ⚪ | Safari, Calendar, Preview, PowerPoint | Try a workflow in one of these apps | A first report is welcome. |
 
-**Known issue in 0.1.34.** In headless tests, the released helper saved an unchanged schedule more than once in 3 of 10 runs and a room booking more than once in 2 of 3. The final data looked correct in every run. These buttons were labeled Save and did not ask for confirmation. We have yet to reproduce this in a live browser.
+**Known issue in 0.1.34.** In headless tests, the released helper saved an unchanged schedule more than once in 3 of 10 runs and a room booking more than once in 2 of 3. The final data looked correct in every run. These buttons were labeled Save and did not ask for confirmation. We observed these repeats in an automated browser host.
+
+**Retested for 0.1.35.** We replayed eight recorded failures against a test server and counted its writes. Each run sent the intended values once. The forms showed the same editable fields after Save, so Hansom reported the result as unverified. A separate native WebKit test counted one submission from one Save press.
+
+Hansom tracks a Save when it can read the whole form, the fields contain short, labeled text or choices, and the page buttons are an English Save and an optional Cancel. A password field, an open dialog or another button such as Delete puts a page outside this check.
+
+During one task, Hansom skips another Save with the same values on the same record. Changed values can be submitted after your approval when Hansom can identify the browser window and form. If a page leaves you unsure whether it saved, check the app first. You can ask Hansom to try again. In the open conversation, repeating the most recent matching submission requires confirmation. Starting a new conversation or reopening one clears that check. The tests could count server writes. Hansom could see only the page and its messages.
+
+For a Save combined with another request, the receipt can include a visible lookup, a result shown by another app, or exact cells. A calculation the model does mentally can be omitted. Hansom tells you if it leaves out part of the answer.
 
 [Report a workflow you tried](https://github.com/sofianhamiti/hansom/issues/new?template=workflow.yml) with the app, version, task and outcome. A failure or manual step is worth reporting. Use invented data. If you know a useful app control or shortcut, [contribute a short guide](../CONTRIBUTING.md).
 

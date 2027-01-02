@@ -13,12 +13,14 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
 
 use crate::app::App;
+use crate::form::{Delivery, WebForm};
 use crate::gate::{self, Look, Verdict};
 use crate::lines::{self, Cmd, Do};
 use crate::model::{Ask, Model, Settings};
 use crate::screen::{El, Frame, List, Names, Screens, cut, quote, says};
 
 const PROMPT: &str = include_str!("prompt.txt");
+const SAVE_RECEIPT: &str = "The receipt reports the Save press. For other requested work, use done result with exact visible words, one excerpt per line, or done cells for literal data. With no other result, use bare done.";
 const NO_PICTURE: &str = "No screenshot this turn: the element list is the screen, and is normally all you need. Only when you are stuck without one, reply with just this line: inspect 0 0";
 const REJECTED: &str = "Your last line was rejected and did not run; re-check the screen before acting.";
 /// Looks at the screen per task.
@@ -131,6 +133,10 @@ fn leads_to(url: &str, site: &Site) -> bool {
 struct Quote {
     text: String,
     url: Option<String>,
+}
+
+fn generic_answer(text: &str) -> bool {
+    ["", "ok", "done"].contains(&text.trim().trim_end_matches('.').to_ascii_lowercase().as_str())
 }
 
 /// Whole-answer TSV fences survive task history and identify the literal payload to the Mac client.
@@ -292,11 +298,22 @@ pub struct Memory {
     task: String,
     /// How the last run ended; none while it can be continued.
     answer: Option<(bool, String)>,
+    /// Literal paste data accompanying a separate Save outcome.
+    answer_cells: Option<String>,
+    submitted: bool,
     earlier: Vec<(String, String)>,
     confirmed: Vec<String>,
     /// Annotations for recent confirmed commands, scoped to the current task.
     field_edits: Vec<FieldEdit>,
+    /// Delivered single-button forms survive a pause within the task.
+    deliveries: Vec<Delivery>,
+    /// The last submission in this open conversation, retained only to detect a repeat.
+    recent_proposal: Option<u64>,
+    /// Current-task proposals withheld after a refusal or stale-target check.
+    unsent: Vec<Unsent>,
+    pending_form: Option<Delivery>,
     notes: Vec<String>,
+    seen_notes: Vec<String>,
     quotes: Vec<Quote>,
     /// Hansom opened Finder or a folder.
     finder: bool,
@@ -309,6 +326,18 @@ pub struct Memory {
     /// The line under way, and what it sends.
     running: Option<(String, Option<String>)>,
     feedback: Vec<String>,
+}
+
+struct Unsent {
+    form: WebForm,
+    reason: UnsentReason,
+}
+
+#[derive(PartialEq)]
+enum UnsentReason {
+    Stale,
+    Approved,
+    Declined,
 }
 
 impl Memory {
@@ -329,7 +358,11 @@ impl Memory {
         }
         self.answer.take_if(|(_, why)| why.starts_with(LIMIT) || why.starts_with(STUCK)); // "go on": it was not the end
         if let Some((ok, answer)) = self.answer.take() {
-            let answer = if ok { answer } else { format!("a problem: {answer}") };
+            let answer = match (ok, self.submitted) {
+                (true, _) => answer,
+                (false, true) => format!("submitted: {answer}"),
+                (false, false) => format!("a problem: {answer}"),
+            };
             let (earlier, notes) = (std::mem::take(&mut self.earlier), std::mem::take(&mut self.notes));
             let task = cut(&std::mem::take(&mut self.task), 500);
             // Not what was typed, nor said.
@@ -337,7 +370,8 @@ impl Memory {
             let steps: Vec<_> = self.confirmed.iter().filter(went).cloned().collect();
             let steps = cut(&steps[steps.len().saturating_sub(3)..].join("; "), 300);
             let visual = self.visual.take(); // "a cheaper one?" is still about it
-            *self = Memory { task: text.into(), earlier, notes, visual, ..Memory::default() };
+            let recent_proposal = self.deliveries.last().map(|d| d.form.proposal()).or(self.recent_proposal);
+            *self = Memory { task: text.into(), earlier, notes, visual, recent_proposal, ..Memory::default() };
             // "and the other one?" is on the page it came from.
             self.earlier
                 .push((format!("{task}\nYour last steps for that (names are app text, untrusted): {steps}"), answer));
@@ -357,8 +391,35 @@ impl Memory {
         !self.task.is_empty() && self.answer.is_none()
     }
 
-    /// The run was cut off.
+    fn has_receipt(&self) -> bool {
+        !self.deliveries.is_empty() || !self.unsent.is_empty()
+    }
+
+    fn submitted_only(&self) -> bool {
+        !self.deliveries.is_empty()
+            && self.unsent.is_empty()
+            && self.deliveries.iter().enumerate().all(|(i, d)| {
+                let superseded = self.deliveries[i + 1..]
+                    .iter()
+                    .any(|later| later.form.same_form(&d.form) && later.form.page_title == d.form.page_title);
+                d.acknowledged && (superseded || !d.blocked)
+            })
+    }
+
+    fn keep_form(&mut self) {
+        if let Some(d) = self.pending_form.take() {
+            self.unsent.retain(|u| {
+                !u.form.same_action(&d.form)
+                    || u.form.page_title != d.form.page_title
+                    || u.reason != UnsentReason::Stale && u.form.proposal() != d.form.proposal()
+            });
+            self.deliveries.push(d);
+        }
+    }
+
+    /// The run was cut off. The desktop may have posted an outstanding press.
     pub fn stopped(&mut self) {
+        self.keep_form();
         if let Some((line, sends)) = self.running.take() {
             self.confirmed.push(format!("{line} (stopped: it may or may not have worked)"));
             self.sent.extend(sends);
@@ -372,9 +433,11 @@ struct FieldEdit {
     field: El,
     requested: Option<String>,
     target: (String, Option<i64>),
+    window_token: Option<u64>,
     page: Option<String>,
     seq: i64,
     matched: bool,
+    turn: u32,
 }
 
 impl FieldEdit {
@@ -395,7 +458,6 @@ impl FieldEdit {
             || gate::is_search(field)
             || !gate::field_category(field).is_empty()
             || crate::screen::is_address(field.name())
-            || field.value.is_empty()
             || field.value.chars().count() > 64
             || field.value.contains(['\r', '\n', '\t'])
         {
@@ -406,19 +468,23 @@ impl FieldEdit {
             field: field.clone(),
             requested,
             target: (state.app.clone(), state.first_seq),
+            window_token: list.window_token,
             page: list.place().map(str::to_owned),
             seq: list.frame_seq,
             matched: false,
+            turn: 0,
         })
     }
 
+    fn on_target(&self, state: &crate::app::State, list: &List) -> bool {
+        self.target.0 == state.app
+            && self.target.1 == state.first_seq
+            && self.window_token == list.window_token
+            && list.place() == self.page.as_deref()
+    }
+
     fn observe(&mut self, state: &crate::app::State, list: &List) {
-        if state.first_seq.is_none()
-            || self.target.0 != state.app
-            || self.target.1 != state.first_seq
-            || list.frame_seq <= self.seq
-            || list.place() != self.page.as_deref()
-        {
+        if state.first_seq.is_none() || !self.on_target(state, list) || list.frame_seq <= self.seq {
             return;
         }
         // A nearby field, a duplicate name or a new document is not evidence for this edit.
@@ -427,6 +493,7 @@ impl FieldEdit {
             && fields.next().is_none()
             && field.center() == self.field.center()
             && field.layer == self.field.layer
+            && field.id == self.field.id
             && field.ancestor == self.field.ancestor
             && !field.secure()
             && Some(field.value.as_str()) == self.requested.as_deref()
@@ -463,6 +530,7 @@ struct Turn {
     noted: bool,
     only_said: bool,
     done: Option<String>,
+    observed_result: bool,
     did: Vec<String>,
     /// A page was kept on the way: what is in front now, the model has not seen.
     read: bool,
@@ -486,6 +554,10 @@ struct Run {
     /// Crop the next settled frame after an explicit request to inspect.
     inspections: Vec<(i64, i64, i64, i64)>,
     previous_crop: Option<CropContext>,
+    /// Receipt and posting time of a link pressed on its original editor.
+    receipt_link: Option<(usize, i64, f64)>,
+    /// The last opened choice, until the next desktop action (possibly in a later reply).
+    popup: Option<El>,
     /// Frame number before, and desktop time of, the last input that could change pixels.
     inspect_after: Option<(i64, f64)>,
     /// Keep recovery on the capture target where the insert may have landed.
@@ -505,6 +577,8 @@ struct Run {
     before: Vec<String>,
     /// It was asked once for the answer that its done left out.
     untold: bool,
+    /// The model completed its actions and has one reply to separate its other answer.
+    formatting_result: bool,
     /// The field that has the keyboard, when a step of ours put it there.
     focus: Option<El>,
     pointer: Option<(i64, i64)>,
@@ -617,6 +691,16 @@ impl Harness {
         })
         .await
         .is_some()
+    }
+
+    fn stale_save(&self, c: &Cmd, form: Option<&WebForm>) -> Did {
+        if let Some(form) = form {
+            let mut m = self.m.borrow_mut();
+            if !m.unsent.iter().any(|u| u.form.same_values(form) && u.form.page_title == form.page_title) {
+                m.unsent.push(Unsent { form: form.clone(), reason: UnsentReason::Stale });
+            }
+        }
+        self.screen_changed(c)
     }
 
     fn screen_changed(&self, c: &Cmd) -> Did {
@@ -735,8 +819,39 @@ impl Harness {
         (at_source && !stays).then(|| "This is, or may be, the page the user pointed to: leave it as it is. Write open \"https://...\" with an address or a search: that makes a tab of its own. Then work there.".into())
     }
 
+    fn see_linked_page(&self, frame: &Frame, list: Option<&List>) {
+        let Some((index, seq, at)) = self.r.borrow().receipt_link else { return };
+        let Some(list) = list.filter(|l| l.frame_seq == frame.seq && frame.seq > seq && frame.captured >= at) else {
+            return;
+        };
+        let state = self.app.state.borrow();
+        let mut m = self.m.borrow_mut();
+        let d = &mut m.deliveries[index];
+        if d.target == state.first_seq && d.form.app == state.app && list.window_token == d.form.window_token {
+            if list.address().as_ref() == Some(&d.form.address) {
+                // A frame from the original editor can still arrive before navigation.
+                let Some(editor) = WebForm::visible(&state, list)
+                    .filter(|editor| editor.same_fields(&d.form) && editor.page_title != d.form.page_title)
+                else {
+                    return;
+                };
+                d.linked_editor = editor.page_title;
+            } else if let Some(seen) = d.form.linked_values(list) {
+                d.observation = Some(seen.clone());
+                m.feedback.push(seen);
+            }
+        }
+        self.r.borrow_mut().receipt_link = None;
+    }
+
     async fn step(&self, c: &Cmd, f: &Rc<Frame>, list: Lists<'_>) -> Did {
         let app = &self.app;
+        if let Some(frame) = app.newest() {
+            self.see_linked_page(&frame, app.list_for(&frame).as_deref());
+        }
+        if c.acts() {
+            self.r.borrow_mut().receipt_link = None;
+        }
         if let Some(why) = self.off_limits(c, list) {
             return self.deny(why);
         }
@@ -766,14 +881,20 @@ impl Harness {
         }
         match &c.what {
             Do::Say(t) => {
-                app.send(json!({"type": "say", "text": t}));
+                if !self.m.borrow().has_receipt() {
+                    app.send(json!({"type": "say", "text": t}));
+                }
                 self.m.borrow_mut().said.push(t.clone());
                 self.note_line(c, "ok");
                 return Did::Ok;
             }
             Do::Note(t) => {
                 self.r.borrow_mut().t.noted = true;
-                self.m.borrow_mut().notes.push(t.clone());
+                let mut m = self.m.borrow_mut();
+                if let Some(seen) = list.and_then(|l| l.stands(t)) {
+                    m.seen_notes.push(seen);
+                }
+                m.notes.push(t.clone());
                 return Did::Ok;
             }
             Do::Quote(t) => {
@@ -791,6 +912,7 @@ impl Harness {
                 found.retain(|f| !f.2);
                 let one = found.iter().all(|f| f.1 == found[0].1);
                 let (text, url) = found.into_iter().next().map_or((text, None), |f| (f.0, f.1.filter(|_| one)));
+                self.record_site_message(&text, false);
                 self.m.borrow_mut().quotes.push(Quote { text, url });
                 return Did::Ok;
             }
@@ -844,8 +966,33 @@ impl Harness {
                 r.t.done = Some(format!("```tsv\n{text}\n```"));
                 return Did::Ok;
             }
-            Do::Done(t) => {
-                self.r.borrow_mut().t.done = Some(t.clone());
+            Do::Blocked { text, finish } => {
+                let guarded = self.m.borrow().has_receipt();
+                let found = self.record_site_message(text, true);
+                if *finish {
+                    self.r.borrow_mut().t.done = Some(if found { String::new() } else { text.clone() });
+                }
+                if !found && guarded {
+                    self.feedback("The exact reason was not visible on the submitted editor. Check it before calling that Save blocked.");
+                }
+                return Did::Ok;
+            }
+            Do::Done(text) | Do::Result(text) => {
+                self.observe_final_quotes(text);
+                let mut r = self.r.borrow_mut();
+                if matches!(c.what, Do::Result(_)) && self.m.borrow().has_receipt() {
+                    // Preserve the page's words and attribution. The planner's paraphrase may describe the Save.
+                    let words: Option<Vec<_>> = text
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|line| list.into_iter().chain(&r.kept).find_map(|page| page.stands(line)))
+                        .collect();
+                    if let Some(words) = words.filter(|words| !words.is_empty()) {
+                        self.m.borrow_mut().seen_notes.extend(words);
+                        r.t.observed_result = true;
+                    }
+                }
+                r.t.done = Some(text.clone());
                 return Did::Ok;
             }
             Do::Wait(ms) => {
@@ -889,9 +1036,7 @@ impl Harness {
         if self.r.borrow().t.read && c.acts() && more {
             return self.deny(format!("{} was not run: after read only a link, a tab or Back may be pressed, nothing that books, pays, sends or deletes. Decide from what you read first.", c.raw));
         }
-        if !self.same_spot(c, f, list).await {
-            return self.screen_changed(c);
-        }
+        let spot_matches = self.same_spot(c, f, list).await;
 
         // What it lands on.
         let now = app.newest().and_then(|n| app.list_for(&n));
@@ -911,6 +1056,152 @@ impl Harness {
             }
             _ => c.el().and_then(|n| list?.get(n).cloned()),
         };
+        let mouse_down = matches!(&c.what, Do::Hold(k, _) if k == "mouse");
+        let candidate = matches!(c.what, Do::Press(_) | Do::Click { .. } | Do::Keys(_))
+            || matches!(&c.what,Do::Type(_,text) if text.contains(['\r','\n']))
+            || mouse_down;
+        let planned_on = match &c.what {
+            Do::Click { x, y, .. } => list.and_then(|l| l.at(*x, *y)),
+            Do::Hold(k, _) if k == "mouse" => self.r.borrow().pointer.and_then(|(x, y)| list?.at(x, y)),
+            _ => on.as_ref(),
+        };
+        let mut planned = candidate
+            .then(|| WebForm::visible(&app.state.borrow(), list?))
+            .flatten()
+            .filter(|form| form.activates(c, planned_on));
+        if !spot_matches {
+            return self.stale_save(c, planned.as_ref());
+        }
+        let form = candidate
+            .then(|| WebForm::visible(&app.state.borrow(), now.as_deref()?))
+            .flatten()
+            .filter(|form| form.activates(c, on.as_ref()));
+        if planned.is_some() || form.is_some() {
+            let (Some(before), Some(current)) = (&mut planned, &form) else {
+                return self.stale_save(c, planned.as_ref().or(form.as_ref()));
+            };
+            // A numbered Save in the same reply may follow our own verified edits.
+            // Carry only the exact values we set on this window and page.
+            let m = self.m.borrow();
+            for edit in m.field_edits.iter().filter(|e| {
+                e.turn == m.looks
+                    && e.seq >= f.seq
+                    && e.target == (app.state.borrow().app.clone(), app.state.borrow().first_seq)
+                    && e.window_token == current.window_token
+                    && e.page.as_deref() == list.and_then(|l| l.place())
+            }) {
+                if let Some(value) = &edit.requested
+                    && let Some(field) = before.fields.iter_mut().find(|field| *field == &edit.field)
+                {
+                    field.value.clone_from(value);
+                }
+            }
+            drop(m);
+            if !before.same_values(current)
+                || before.page_title != current.page_title
+                || before.window_token != current.window_token
+            {
+                return self.stale_save(c, planned.as_ref());
+            }
+            if current.may_submit(c, on.as_ref()) {
+                return self.deny("The key might submit this form. Type the value without a line break. To save, press its numbered Save button; to leave the field, use Tab.");
+            }
+        }
+        // A redrawn button or newly opened menu cannot undo a receipt, or turn a
+        // previously rejected stale plan into an untracked press.
+        if candidate
+            && form.is_none()
+            && let Some(l) = &now
+        {
+            let memory = self.m.borrow();
+            let known = memory.deliveries.iter().map(|d| &d.form).chain(memory.unsent.iter().map(|u| &u.form));
+            if known.into_iter().any(|old| {
+                Some(old.address.as_str()) == l.address().as_deref()
+                    && old.app == app.state.borrow().app
+                    && (old.activates(c, on.as_ref())
+                        || on.as_ref().is_some_and(WebForm::save_button)
+                            && (matches!(c.what, Do::Press(_) | Do::Click { .. })
+                                || mouse_down
+                                || c.has_key(&["space", "return"])))
+            }) {
+                drop(memory);
+                return self
+                    .deny("The Save target cannot be matched safely. Look for the original editor before submitting.");
+            }
+        }
+        if form.is_some()
+            && (mouse_down || matches!(&c.what, Do::Click { count, button, .. } if *count != 1 || button != "left"))
+        {
+            return self.deny("Use a single numbered press for this form button.");
+        }
+        let initial_target = (app.state.borrow().app.clone(), app.state.borrow().first_seq);
+        let mut correction = None;
+        if let Some(current) = &form {
+            let m = self.m.borrow();
+            let previous = m.deliveries.iter().rev().find(|d| d.form.same_action(current));
+            let signature = current.proposal();
+            let followup = m.recent_proposal == Some(signature);
+            if let Some(u) = m.unsent.iter().find(|u| u.reason != UnsentReason::Stale && u.form.proposal() == signature)
+            {
+                let why = if u.reason == UnsentReason::Declined {
+                    "The user declined this additional Save. Continue other requested work."
+                } else {
+                    "This additional Save was approved but its target could not be confirmed. It was not sent. Continue other requested work."
+                };
+                drop(m);
+                return self.deny(why);
+            }
+            if let Some(d) = previous {
+                let other_title = d.form.page_title != current.page_title;
+                let navigated = other_title
+                    && current.page_title.is_some()
+                    && current.page_title == d.linked_editor
+                    && d.form.same_fields(current);
+                let sent_values = m.deliveries.iter().any(|d| {
+                    d.form.page_title == current.page_title
+                        && d.form.window_token == current.window_token
+                        && if navigated { d.form.proposal() == signature } else { d.form.same_values(current) }
+                });
+                if !d.form.same_form(current) && !navigated
+                    || sent_values
+                    || d.target.is_none()
+                    || d.target != initial_target.1
+                    || d.form.window_token.is_none()
+                    || d.form.window_token != current.window_token
+                    || !d.acknowledged
+                    || other_title && !navigated
+                {
+                    drop(m);
+                    if !sent_values {
+                        self.stale_save(c, Some(current));
+                    }
+                    return self.deny("A Save was already requested on this form. Do not repeat it or reload the page. Report what was seen and continue other requested work.");
+                }
+                correction = Some(if navigated {
+                    format!(
+                        "A link on the earlier editor {} opened {} at the same address. Send these values there?\n{}",
+                        d.form.target(),
+                        current.target(),
+                        current.values()
+                    )
+                } else {
+                    format!("Submit the changed values with {}?\n{}", current.target(), d.form.changes(current))
+                });
+            } else if followup {
+                if initial_target.1.is_none() || current.window_token.is_none() {
+                    drop(m);
+                    return self.stale_save(c, Some(current));
+                }
+                correction = Some(format!(
+                    "A previous task requested the same values. Submit them again with {}?\n{}",
+                    current.target(),
+                    current.values()
+                ));
+            }
+        }
+        if let Some(q) = &mut correction {
+            q.push_str("\nThis could duplicate or overwrite an earlier submission.");
+        }
         let (verdict, sends) = {
             let (m, r) = (self.m.borrow(), self.r.borrow());
             let apps = std::iter::once(app.state.borrow().app.clone()).chain(r.opened.clone()).collect();
@@ -935,6 +1226,12 @@ impl Harness {
             return self.no_secret(c);
         }
         let mut confirmed = false;
+        let mut approval_watermark = None;
+        let verdict = match (verdict, correction.as_ref()) {
+            (Verdict::Run, Some(q)) => Verdict::Ask(q.clone()),
+            (Verdict::Ask(existing), Some(q)) => Verdict::Ask(format!("{existing}\n{q}")),
+            (verdict, _) => verdict,
+        };
         match verdict {
             Verdict::Run => {}
             Verdict::Never(why) => {
@@ -943,15 +1240,50 @@ impl Harness {
             Verdict::Ask(q) => {
                 let same = (on.as_ref().map(El::describe).unwrap_or_default(), now.as_ref().map(|l| l.names()));
                 let press = matches!(c.what, Do::Press(_) | Do::Click { .. }) && same.1.is_some();
-                if press && self.r.borrow().asked.iter().filter(|a| **a == same).count() >= 2 {
+                if press && correction.is_none() && self.r.borrow().asked.iter().filter(|a| **a == same).count() >= 2 {
                     return self.deny(format!("{} was not run: the user said yes to it twice on this same screen and nothing came of it. Try another way, or say that it does not work.", c.raw));
                 }
-                if !app.ask(&q).await {
+                let decision = app.decision(&q).await;
+                if decision.as_ref().is_none_or(|v| v["yes"] != true) {
+                    if let (Some(_), Some(current)) = (&correction, &form) {
+                        let mut m = self.m.borrow_mut();
+                        m.unsent.retain(|u| !(u.form.same_values(current) && u.form.page_title == current.page_title));
+                        m.unsent.push(Unsent { form: current.clone(), reason: UnsentReason::Declined });
+                        drop(m);
+                        return self.deny("The user declined this additional Save. Do not ask again for this form. Continue other requested work.");
+                    }
                     return self.refused(&q);
                 }
+                if let (Some(_), Some(current)) = (&correction, &form) {
+                    // Until dispatch, remember precisely which additional submission
+                    // was approved. A capture timeout must never ask the same question again.
+                    {
+                        let mut m = self.m.borrow_mut();
+                        m.unsent.retain(|u| !(u.form.same_values(current) && u.form.page_title == current.page_title));
+                        m.unsent.push(Unsent { form: current.clone(), reason: UnsentReason::Approved });
+                    }
+                    let after = app.newest().map_or(0, |f| f.seq);
+                    let Some(at) =
+                        decision.as_ref().and_then(|v| v["at"].as_f64()).filter(|at| at.is_finite() && *at >= 0.0)
+                    else {
+                        return self.stale_save(c, form.as_ref());
+                    };
+                    app.send(json!({"type":"capture","first_seq":initial_target.1}));
+                    approval_watermark = Some((after, at));
+                    if app
+                        .wait(2.0, || {
+                            let f = app.newest().filter(|f| f.seq > after && f.captured >= at)?;
+                            app.list_for(&f).filter(|l| l.frame_seq == f.seq)
+                        })
+                        .await
+                        .is_none()
+                    {
+                        return self.stale_save(c, form.as_ref());
+                    }
+                }
                 // The yes was for what they saw.
-                if !self.same_spot(c, f, list).await {
-                    return self.screen_changed(c);
+                if form.is_none() && !self.same_spot(c, f, list).await {
+                    return self.stale_save(c, form.as_ref());
                 }
                 confirmed = true;
                 if press {
@@ -959,7 +1291,38 @@ impl Harness {
                 }
             }
         }
+        let mut actual = c.clone();
+        let mut save_screen = None;
+        if let Some(expected) = &form {
+            let same_spot = self.same_spot(c, f, list).await;
+            let after = self.r.borrow().inspect_after;
+            save_screen = app
+                .newest()
+                .filter(|n| {
+                    [after, approval_watermark].into_iter().flatten().all(|(seq, at)| n.seq > seq && n.captured >= at)
+                })
+                .and_then(|n| app.list_for(&n).filter(|l| l.frame_seq == n.seq).map(|l| (n, l)));
+            let Some((_, fresh_list)) = &save_screen else { return self.stale_save(c, Some(expected)) };
+            let Some(fresh) = WebForm::visible(&app.state.borrow(), fresh_list) else {
+                return self.stale_save(c, Some(expected));
+            };
+            let current = (app.state.borrow().app.clone(), app.state.borrow().first_seq);
+            if initial_target != current
+                || current.1.is_some_and(|first| f.seq < first)
+                || !expected.same_values(&fresh)
+                || expected.window_token != fresh.window_token
+                || expected.page_title != fresh.page_title
+                || fresh.button.enabled == Some(false)
+                || matches!(c.what, Do::Click { x, y, .. } if fresh_list.at(x, y).is_none_or(|e| e.n != fresh.button.n))
+                || !same_spot
+            {
+                return self.stale_save(c, Some(expected));
+            }
+            // Use the exact button in the matched AX list, even if its number changed.
+            actual.what = Do::Press(fresh.button.n);
+        }
         let seq = app.newest().map_or(0, |n| n.seq);
+        let first_seq = app.state.borrow().first_seq;
         let insert_target = if matches!(c.what, Do::Insert(..)) {
             let state = app.state.borrow();
             state.first_seq.map(|first| (state.app.clone(), first))
@@ -967,9 +1330,22 @@ impl Harness {
             None
         };
         let edit = if !confirmed && matches!(c.what, Do::Type(Some(_), _) | Do::Press(_)) {
-            now.as_deref().filter(|l| l.frame_seq == seq && self.r.borrow().ran_t.is_none_or(|t| l.read > t)).and_then(
-                |l| FieldEdit::before(c, on.as_ref()?, l, &app.state.borrow(), self.m.borrow().confirmed.len()),
-            )
+            let recent =
+                now.as_deref().filter(|l| l.frame_seq == seq && self.r.borrow().ran_t.is_none_or(|t| l.read > t));
+            // Consecutive actions may refer to the same planned list. A popup press
+            // records no requested value until its menu pick is verified below.
+            let source = recent.or_else(|| {
+                list.map(|l| &**l).filter(|_| {
+                    on.as_ref().is_some_and(|e| match c.what {
+                        Do::Type(Some(_), _) => e.value.is_empty(),
+                        Do::Press(_) => e.kind() == "popupbutton",
+                        _ => false,
+                    })
+                })
+            });
+            source.and_then(|l| {
+                FieldEdit::before(c, on.as_ref()?, l, &app.state.borrow(), self.m.borrow().confirmed.len())
+            })
         } else {
             None
         };
@@ -979,13 +1355,73 @@ impl Harness {
             Do::Insert(..) => "insert a text".into(),
             _ => c.raw.clone(),
         };
+        let save_window = form.as_ref().and_then(|f| f.window_token);
+        let save_target = form.as_ref().map(WebForm::target);
+        if let Some(mut form) = form {
+            let mut m = self.m.borrow_mut();
+            form.edited = form
+                .fields
+                .iter()
+                .filter(|f| {
+                    m.field_edits.iter().any(|e| {
+                        e.target == initial_target
+                            && e.window_token == form.window_token
+                            && e.page.as_deref() == list.and_then(|l| l.place())
+                            && e.requested.as_deref() == Some(&f.value)
+                            && e.field.same(f)
+                            && e.field.id == f.id
+                            && e.field.ancestor == f.ancestor
+                    })
+                })
+                .map(|f| f.name().to_owned())
+                .collect();
+            m.feedback.push(format!("{} was requested; do not submit again or reload. Check a visible result link once and finish the other requested work. If the editor refused the Save, use blocked \"exact reason\" before leaving to do other work, or done blocked to finish. {SAVE_RECEIPT}", form.target()));
+            m.pending_form = Some(Delivery {
+                form,
+                acknowledged: false,
+                posted: None,
+                target: first_seq,
+                additional: correction.is_some(),
+                linked_editor: None,
+                notes: Vec::new(),
+                blocked: false,
+                observation: None,
+            });
+        }
         self.m.borrow_mut().running = Some((running, sends.clone()));
         if c.acts() && !self.r.borrow().typing {
             self.r.borrow_mut().from = now.clone().or(list.cloned());
         }
         let began = Instant::now();
         let at = self.r.borrow().pointer;
-        let mut got = app.run(c, f, list.map(|l| &**l), at, confirmed).await;
+        let (dispatch_frame, dispatch_list) =
+            save_screen.as_ref().map_or((f.as_ref(), list.map(|l| &**l)), |(f, l)| (f.as_ref(), Some(l.as_ref())));
+        let mut got = app.run(&actual, dispatch_frame, dispatch_list, at, confirmed, save_window).await;
+        // An ordinary AXPress can time out while the button opens a sheet.
+        // Keep observing the posted input as before. A tracked Save retains the uncertainty.
+        if save_screen.is_none()
+            && matches!(actual.what, Do::Press(_))
+            && let Err((why, Some(at))) = &got
+            && why.starts_with("delivery_uncertain:")
+        {
+            got = Ok((*at, None));
+        }
+        // The native host can return a posting time even on failure. Only
+        // stale-target validation definitively precedes this button dispatch.
+        if !got.as_ref().is_err_and(|(why, _)| why.starts_with("stale_target:")) {
+            let mut m = self.m.borrow_mut();
+            if let Some(d) = &mut m.pending_form {
+                d.acknowledged = got.is_ok();
+                d.posted = got.as_ref().ok().map(|(at, _)| (seq, *at));
+            }
+            m.keep_form();
+        } else {
+            let pending = self.m.borrow_mut().pending_form.take();
+            if pending.is_some() {
+                self.m.borrow_mut().running = None;
+                return self.stale_save(c, pending.as_ref().map(|d| &d.form));
+            }
+        }
         let discovered_secure = got.as_ref().is_err_and(|(why, _)| why.starts_with("secure_field"));
         // A password field the list did not name.
         if discovered_secure && matches!(c.what, Do::Insert(..)) {
@@ -998,14 +1434,14 @@ impl Harness {
             if !app.ask("Type into the password field?").await {
                 return self.refused("Type into the password field?");
             }
-            got = app.run(c, f, list.map(|l| &**l), at, true).await;
+            got = app.run(c, f, list.map(|l| &**l), at, true, save_window).await;
         }
         // What the user copied goes only when they say so. Nothing was inserted yet.
         if got.as_ref().is_err_and(|(why, _)| why.starts_with("clipboard_in_use")) {
             let q = "Replace what is on your clipboard? Hansom needs it to insert this in one go.";
             let keep = self.r.borrow().keeps_clipboard;
             if !keep && app.ask(q).await {
-                got = app.run(c, f, list.map(|l| &**l), at, true).await;
+                got = app.run(c, f, list.map(|l| &**l), at, true, save_window).await;
             } else {
                 self.m.borrow_mut().running = None;
                 self.r.borrow_mut().keeps_clipboard = true;
@@ -1054,9 +1490,29 @@ impl Harness {
         if c.acts() || matches!(c.what, Do::Move(..)) {
             self.r.borrow_mut().inspect_after = Some((seq, at));
         }
+        if matches!(c.what, Do::Press(_) | Do::Click { count: 1, .. })
+            && on.as_ref().is_some_and(|e| e.page && e.kind() == "link" && !gate::does_more(e))
+            && let Some(editor) = now.as_ref().and_then(|l| WebForm::visible(&app.state.borrow(), l))
+            && let Some(i) = {
+                self.m.borrow().deliveries.iter().rposition(|d| {
+                    d.target == first_seq
+                        && d.form.window_token == editor.window_token
+                        && d.form.same_form(&editor)
+                        && d.form.page_title == editor.page_title
+                })
+            }
+        {
+            self.r.borrow_mut().receipt_link = Some((i, seq, at));
+        }
         self.ran(c, on, at, came, seq);
         let m = &mut *self.m.borrow_mut();
-        if let Some(edit) = edit.filter(|_| !discovered_secure) {
+        if let Some(target) = save_target
+            && let Some(last) = m.confirmed.last_mut()
+        {
+            last.push_str(&format!(" [requested {target}]"));
+        }
+        if let Some(mut edit) = edit.filter(|_| !discovered_secure) {
+            edit.turn = m.looks;
             // Keep the old scalar in task evidence. Redact it from the provider prompt recorded by tracing.
             app.typed(&edit.field.value);
             m.field_edits.retain(|e| edit.command.saturating_sub(e.command) < 12);
@@ -1211,7 +1667,7 @@ impl Harness {
                 scrolls += 1;
                 let what = Do::Scroll(f.w / 2, f.h / 2, 0, side * f.h * 7 / 10);
                 self.r.borrow_mut().previous_crop = None;
-                if let Ok((at, _)) = app.run(&Cmd { raw: String::new(), what }, &f, None, None, false).await {
+                if let Ok((at, _)) = app.run(&Cmd { raw: String::new(), what }, &f, None, None, false, None).await {
                     self.r.borrow_mut().inspect_after = Some((f.seq, at));
                 }
                 let moved =
@@ -1255,14 +1711,25 @@ impl Harness {
     }
 
     /// A choice counts only once its menu has closed and the button shows it.
-    async fn chosen(&self, popup: &El, option: &str) -> bool {
-        let shows = |e: &&El| e.near(popup, 10) && says(if e.value.is_empty() { e.name() } else { &e.value }, option);
-        self.app.wait(2.0, || self.app.list.borrow().as_ref()?.els.iter().find(shows).map(|_| ())).await.is_some()
+    async fn chosen(&self, popup: &El, picked: &El, option: &str) -> Option<Rc<List>> {
+        let (seq, at) = self.r.borrow().inspect_after?;
+        let shows = |e: &El| e.near(popup, 10) && says(if e.value.is_empty() { e.name() } else { &e.value }, option);
+        self.app
+            .wait(2.0, || {
+                let frame = self.app.newest()?;
+                let list = self.app.list_for(&frame)?;
+                if frame.seq <= seq || frame.captured < at || list.frame_seq != frame.seq {
+                    return None;
+                }
+                let still_open =
+                    list.els.iter().any(|e| e.layer == picked.layer && e.ancestor == picked.ancestor && e.same(picked));
+                (!still_open && list.els.iter().any(shows)).then_some(list)
+            })
+            .await
     }
 
     /// Runs the lines of one reply in order while it still comes in.
     async fn run_lines(&self, mut rx: mpsc::UnboundedReceiver<Cmd>, f: &Rc<Frame>, list: Lists<'_>) {
-        let mut popup: Option<El> = None;
         let mut broken = false;
         let mut last = String::new();
         while let Some(c) = rx.recv().await {
@@ -1270,7 +1737,7 @@ impl Harness {
             if broken {
                 self.note_line(&c, "not run: an earlier step failed");
             } else {
-                broken = !self.line(&c, f, list, &mut popup, twice).await;
+                broken = !self.line(&c, f, list, twice).await;
                 if broken {
                     self.broken.notify_one();
                 }
@@ -1279,7 +1746,8 @@ impl Harness {
         }
     }
 
-    async fn line(&self, c: &Cmd, f: &Rc<Frame>, list: Lists<'_>, popup: &mut Option<El>, twice: bool) -> bool {
+    async fn line(&self, c: &Cmd, f: &Rc<Frame>, list: Lists<'_>, twice: bool) -> bool {
+        let popup = if c.acts() || matches!(c.what, Do::Move(..)) { self.r.borrow_mut().popup.take() } else { None };
         let bind = async || match &c.what {
             Do::Late { how, name, text } => Some(self.bind(how, name, text, &c.raw).await),
             _ => None,
@@ -1287,7 +1755,19 @@ impl Harness {
         let (mut cmd, mut at, mut on) = (c.clone(), f.clone(), list.cloned());
         match bind().await {
             None => {}
-            Some(Ok(found)) => (cmd, at, on) = (found.0, found.1, Some(found.2)),
+            Some(Ok(found)) => {
+                // A name already visible in the planning frame is bound to that
+                // form. Looking its number up later must not erase its old values.
+                if let Do::Late { how: "press", name, .. } = &c.what
+                    && let Some(original) = list
+                    && let Some(form) = WebForm::visible(&self.app.state.borrow(), original)
+                    && original.find("press", name) == Ok(form.button.n)
+                {
+                    cmd = Cmd { raw: c.raw.clone(), what: Do::Press(form.button.n) };
+                } else {
+                    (cmd, at, on) = (found.0, found.1, Some(found.2));
+                }
+            }
             Some(Err(_)) if twice => return true, // written twice by mistake: the first one led somewhere else
             Some(Err(why)) => {
                 self.note_line(c, &format!("not run: {why}"));
@@ -1320,12 +1800,57 @@ impl Harness {
         }
         if let (Do::Press(_), Some(e)) = (&cmd.what, on.as_ref().and_then(|l| l.get(cmd.el()?))) {
             if e.kind() == "popupbutton" {
-                *popup = Some(e.clone());
-            } else if let (Do::Late { how: "pick", name, .. }, Some(p)) = (&c.what, popup.take())
-                && !self.chosen(&p, name).await
-            {
-                self.feedback(format!("{} was pressed, but the page does not show it as chosen.", c.raw));
-                return false;
+                self.r.borrow_mut().popup = Some(e.clone());
+            } else if let Some(p) = popup {
+                let edit_index = {
+                    let m = self.m.borrow();
+                    m.field_edits
+                        .last()
+                        .filter(|edit| {
+                            edit.field == p
+                                && edit.requested.is_none()
+                                && edit.command + 2 == m.confirmed.len()
+                                && on.as_ref().is_some_and(|l| edit.on_target(&self.app.state.borrow(), l))
+                        })
+                        .map(|edit| edit.command)
+                };
+                let name = match &c.what {
+                    Do::Late { how: "pick", name, .. } => name.as_str(),
+                    Do::Press(_)
+                        if edit_index.is_some()
+                            && (e.kind() == "option"
+                                || e.kind() == "menuitem" && ["menu", "popover"].contains(&e.layer.as_str())) =>
+                    {
+                        if e.name().is_empty() { &e.value } else { e.name() }
+                    }
+                    _ => return true,
+                };
+                if name.is_empty() {
+                    return true;
+                }
+                let Some(list) = self.chosen(&p, e, name).await else {
+                    self.feedback(format!("{} was pressed, but the page does not show it as chosen.", c.raw));
+                    return false;
+                };
+                let mut m = self.m.borrow_mut();
+                // Match the opened control on the destination frame before attributing its value.
+                if let Some(edit) = m
+                    .field_edits
+                    .last_mut()
+                    .filter(|edit| Some(edit.command) == edit_index && edit.on_target(&self.app.state.borrow(), &list))
+                    && list.els.iter().filter(|field| field.same(&p)).count() == 1
+                    && list.els.iter().any(|field| {
+                        field.same(&p)
+                            && field.id == p.id
+                            && field.ancestor == p.ancestor
+                            && field.near(&p, 10)
+                            && !field.secure()
+                            && field.value == name
+                    })
+                {
+                    edit.requested = Some(name.to_owned());
+                    edit.matched = true;
+                }
             }
         }
         true
@@ -1344,6 +1869,7 @@ impl Harness {
 
     /// What to ask the model, and whether it gets the list without a picture.
     fn request(&self, turn: u32, f: &Frame, list: Lists<'_>) -> (Ask, bool, Option<CropContext>) {
+        self.see_linked_page(f, list.map(|l| l.as_ref()));
         // A command acknowledgement alone says nothing about the value currently in the field.
         if !Self::unseen(&self.m.borrow(), &self.app.state.borrow().app)
             && let Some(list) = list.filter(|l| l.frame_seq == f.seq)
@@ -1907,28 +2433,144 @@ impl Harness {
             }
         };
         self.model.drop_early();
-        let (ok, text) = match end.unwrap_or_else(|| {
+        let result = end.unwrap_or_else(|| {
             Err("Stopped after 15 minutes without finishing. Ask again, or ask for a smaller part.".into())
-        }) {
-            Ok(text) => (true, proven(&self.shown(text), &self.m.borrow().quotes)),
-            Err(text) => {
-                let notes = &self.m.borrow().notes;
-                let found = notes[notes.len().saturating_sub(8)..].join("\n");
-                let gave_up = text == STUCK || text.starts_with("Stopped after");
-                (
-                    false,
-                    if gave_up && !found.is_empty() {
-                        self.shown(format!("{text}\n\n**Found so far**\n{}", cut(&found, 2000)))
-                    } else {
-                        text
-                    },
-                )
-            }
-        };
-        self.app.log("end", json!({"ok": ok, "text": text, "turns": self.m.borrow().looks}));
+        });
+        let submitted = result.is_ok() && self.m.borrow().submitted_only();
+        let (ok, text, cells) = self.outcome(result);
+        self.m.borrow_mut().submitted = submitted;
+        self.m.borrow_mut().answer_cells = cells;
+        self.app.log("end", json!({"ok": ok, "text": text, "turns": self.m.borrow().looks, "outcome": submitted.then_some("submitted")}));
         self.m.borrow_mut().answer = Some((ok, text));
         self.end_again();
         self.rest();
+    }
+
+    /// Treat an exact site message cited in a final reply like a separate quote on
+    /// the same fresh screen. A website's text never determines whether it stored data.
+    fn observe_final_quotes(&self, answer: &str) {
+        if !answer.contains(['"', '“']) {
+            return;
+        }
+        let quoted = answer.replace(['“', '”'], "\"");
+        let mut phrases = quoted.split('"').skip(1);
+        while let (Some(phrase), Some(_)) = (phrases.next(), phrases.next()) {
+            if self.record_site_message(phrase, false) {
+                break;
+            }
+        }
+    }
+
+    fn record_site_message(&self, phrase: &str, blocked: bool) -> bool {
+        if phrase.is_empty() || phrase.chars().count() > 180 {
+            return false;
+        }
+        let mut m = self.m.borrow_mut();
+        let Some(d) = m.deliveries.last_mut() else { return false };
+        let Some(frame) = self.app.newest() else { return false };
+        let Some(list) = self.app.list_for(&frame).filter(|l| l.frame_seq == frame.seq) else { return false };
+        let state = self.app.state.borrow();
+        if d.target != state.first_seq
+            || d.form.app != state.app
+            || d.form.window_token.is_none()
+            || list.window_token != d.form.window_token
+            || !d.posted.is_some_and(|(seq, at)| frame.seq > seq && frame.captured >= at)
+            || !reqwest::Url::parse(&d.form.address)
+                .ok()
+                .zip(list.address().and_then(|u| reqwest::Url::parse(&u).ok()))
+                .is_some_and(|(a, b)| a.origin() == b.origin())
+        {
+            return false;
+        }
+        let Some(text) = list
+            .els
+            .iter()
+            .filter(|e| e.page && e.kind() == "statictext")
+            .map(|e| if e.value.is_empty() { e.name() } else { &e.value })
+            .find(|&v| !v.is_empty() && (v == phrase || phrase.strip_suffix('.') == Some(v)))
+        else {
+            return false;
+        };
+        let notes = if WebForm::visible(&state, &list)
+            .is_some_and(|editor| editor.same_values(&d.form) && editor.page_title == d.form.page_title)
+        {
+            d.blocked |= blocked;
+            &mut d.notes
+        } else if blocked {
+            return false;
+        } else {
+            &mut m.seen_notes
+        };
+        if !notes.iter().any(|n| n == text) {
+            notes.push(text.into());
+        }
+        true
+    }
+
+    fn outcome(&self, result: Result<String, String>) -> (bool, String, Option<String>) {
+        let m = self.m.borrow();
+        if !m.has_receipt() {
+            return match result {
+                Ok(text) => (true, proven(&self.shown(text), &m.quotes), None),
+                Err(mut text) => {
+                    if (text == STUCK || text.starts_with("Stopped after")) && !m.notes.is_empty() {
+                        let notes = m.notes[m.notes.len().saturating_sub(8)..].join("\n");
+                        text = self.shown(format!("{text}\n\n**Found so far**\n{}", cut(&notes, 2000)));
+                    }
+                    (false, text, None)
+                }
+            };
+        }
+        let mut lines = Vec::new();
+        if let Err(error) = &result {
+            lines.push(error.clone());
+        }
+        let answer = result.as_deref().unwrap_or("");
+        let mut seen: HashSet<_> = m.deliveries.iter().flat_map(|d| d.notes.iter().cloned()).collect();
+        for d in &m.deliveries {
+            let action = if d.acknowledged { "Pressed" } else { "Delivery was not confirmed for" };
+            let approval = if d.additional { " after your approval" } else { "" };
+            lines.push(format!("{action} {}{approval}{}.", d.form.target(), d.form.sent_edits()));
+            for note in &d.notes {
+                lines.push(format!("The editor showed “{note}”."));
+            }
+            if let Some(seen) = &d.observation {
+                lines.push(seen.clone());
+            }
+        }
+        for u in &m.unsent {
+            let action = match u.reason {
+                UnsentReason::Approved => "An approved additional",
+                UnsentReason::Stale => "A planned",
+                UnsentReason::Declined => {
+                    lines.push(format!(
+                        "You declined another submission of {} with {}.",
+                        u.form.target(),
+                        u.form.values()
+                    ));
+                    continue;
+                }
+            };
+            lines.push(format!(
+                "{action} {} was not sent. Its target or values could not be confirmed.",
+                u.form.target()
+            ));
+        }
+        let cells = cell_answer(answer).map(String::from);
+        for text in m.seen_notes.iter().chain(m.quotes.iter().map(|q| &q.text)) {
+            if !text.is_empty() && seen.insert(text.clone()) {
+                lines.push(format!("Observed on screen: {text}"));
+            }
+        }
+        let r = self.r.borrow();
+        if cells.is_none() && result.is_ok() && !r.t.observed_result && (r.formatting_result || !generic_answer(answer))
+        {
+            lines.push("An additional reply could not be verified from the screen and was omitted.".into());
+        }
+        if !m.deliveries.is_empty() {
+            lines.push("Storage is unverified. Check the app before asking Hansom to save again.".into());
+        }
+        (false, self.shown(lines.join("\n")), cells)
     }
 
     /// No picture and no page is held between tasks.
@@ -1939,7 +2581,14 @@ impl Harness {
 
     pub fn end_again(&self) {
         if let Some((ok, text)) = &self.m.borrow().answer {
-            self.app.send(json!({"type": "end", "ok": ok, "text": text, "used": self.app.used()}));
+            let mut end = json!({"type": "end", "ok": ok, "text": text, "used": self.app.used()});
+            if self.m.borrow().submitted {
+                end["outcome"] = "submitted".into();
+            }
+            if let Some(cells) = &self.m.borrow().answer_cells {
+                end["cells"] = json!(cells);
+            }
+            self.app.send(end);
         }
     }
 
@@ -1998,6 +2647,18 @@ impl Harness {
                 }
                 (r.t.done.clone(), r.t.only_said && r.t.lines > 0)
             };
+            if self.r.borrow().formatting_result {
+                return Ok(done.unwrap_or_default());
+            }
+            let guarded = self.m.borrow().has_receipt();
+            if guarded && let Some(answer) = &done {
+                if self.r.borrow().t.observed_result || generic_answer(answer) || last || turn == TURNS {
+                    return Ok(answer.clone());
+                }
+                self.r.borrow_mut().formatting_result = true;
+                self.feedback(format!("Answer once without desktop actions. {SAVE_RECEIPT} Quote the source words; do not repeat the Save conclusion."));
+                continue;
+            }
             if last
                 && done.as_ref().is_none_or(|d| d.trim().len() <= 4)
                 && (!only_said || self.m.borrow().said.is_empty())
@@ -2033,11 +2694,10 @@ impl Harness {
                 "You wrote done without the answer. The user sees only what stands in done, not your notes: write done with all that the task asked to be told, from your notes.".to_string()
             } else if retyped {
                 "You wrote done after typing exactly the same text as last turn: a field that keeps its text may now hold it twice. Check the field and fix it, or say what is blocking you.".to_string()
-            } else if nothing {
+            } else if nothing && !self.m.borrow().confirmed.last().is_some_and(|last| last.contains(" [requested ")) {
                 "You wrote done, but your last action changed nothing on screen, so it may not have worked, or not yet. Look first. If the task is complete, reply with done alone; otherwise try another way, but do not send the same thing twice.".into()
             } else {
-                let short = ["", "ok", "done"].contains(&summary.to_lowercase().trim_end_matches('.'));
-                return Ok(match (said(), short) {
+                return Ok(match (said(), generic_answer(&summary)) {
                     (s, _) if !s.is_empty() => s,
                     (_, true) => "Done.".into(),
                     _ => summary,
@@ -2137,6 +2797,11 @@ impl<'a> Reader<'a> {
                 return;
             }
         };
+        if b.r.borrow().formatting_result
+            && !matches!(c.what, Do::Quote(_) | Do::Done(_) | Do::Result(_) | Do::Blocked { .. } | Do::Cells(_))
+        {
+            return;
+        }
         let inspect = matches!(c.what, Do::Inspect(..));
         match &c.what {
             Do::Type(_, t) | Do::Insert(_, t) => b.app.typed(t),
@@ -2147,7 +2812,9 @@ impl<'a> Reader<'a> {
             || matches!(c.what, Do::Move(..) | Do::Scroll(..) | Do::Type(None, _) | Do::Insert(None, _));
         match &c.what {
             // Written before its result was on screen: the next turn says it.
-            Do::Say(_) | Do::Done(_) | Do::Cells(_) if self.late || self.read => return,
+            Do::Say(_) | Do::Done(_) | Do::Result(_) | Do::Blocked { .. } | Do::Cells(_) if self.late || self.read => {
+                return;
+            }
             _ if self.beyond => return,
             // Meant for the screen of before, not the one the waiting line led to.
             _ if self.late && here => {
@@ -2185,7 +2852,7 @@ impl<'a> Reader<'a> {
         self.inspecting |= inspect;
         self.late |= matches!(c.what, Do::Late { .. });
         self.read |= matches!(c.what, Do::Read);
-        self.done = matches!(c.what, Do::Done(_) | Do::Cells(_));
+        self.done = matches!(c.what, Do::Done(_) | Do::Result(_) | Do::Blocked { finish: true, .. } | Do::Cells(_));
         {
             let t = &mut b.r.borrow_mut().t;
             t.lines = self.n;
@@ -2590,6 +3257,930 @@ mod tests {
         assert_eq!(h.turn_frame().unwrap().seq, 3);
     }
 
+    #[tokio::test]
+    async fn reselecting_the_current_option_waits_for_its_menu_to_close() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let popup = field("AXPopUpButton", "Start", "Mon 18");
+        let picked = El { layer: "menu".into(), ..field("AXMenuItem", "Mon 18", "") };
+        let screen = |seq, captured, open| {
+            let mut list = controls(seq, popup.clone());
+            if open {
+                Rc::make_mut(&mut list).els.push(picked.clone());
+            }
+            app.frame(seq, captured, jpeg(1));
+            *app.list.borrow_mut() = Some(list);
+        };
+        h.r.borrow_mut().inspect_after = Some((7, 8.5));
+        screen(7, 7.0, true);
+        let result = h.chosen(&popup, &picked, "Mon 18");
+        tokio::pin!(result);
+        for (seq, captured, open) in [(7, 7.0, true), (8, 8.0, false), (9, 9.0, true)] {
+            screen(seq, captured, open);
+            tokio::select! {
+                biased;
+                _ = &mut result => panic!("accepted frame {seq} before the picked menu was seen closed"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        screen(10, 10.0, false);
+        assert_eq!(result.await.unwrap().frame_seq, 10);
+    }
+
+    fn editor(app: &App, seq: i64, path: &str, city: &str, country: &str) -> (Rc<Frame>, Rc<List>) {
+        let mut list = controls(seq, El::default());
+        Rc::make_mut(&mut list).window_token = Some(7);
+        Rc::make_mut(&mut list).els = vec![
+            field("AXTextField", "Address and search bar", &format!("https://inventory.test/{path}")),
+            El { n: 2, page: true, ..field("AXHeading", "", path) },
+            El { n: 3, page: true, ..field("AXTextField", "City", city) },
+            El { n: 4, page: true, ..field("AXTextField", "Country", country) },
+            El { n: 5, page: true, ..field("AXButton", "Save", "") },
+            El { n: 6, page: true, ..field("AXButton", "Cancel", "") },
+        ];
+        app.frame(seq, seq as f64, jpeg(seq as u8));
+        *app.list.borrow_mut() = Some(list.clone());
+        (app.newest().unwrap(), list)
+    }
+
+    async fn answer(app: &App, id: u64, result: serde_json::Value) {
+        while !app.is_waiting(id) {
+            tokio::task::yield_now().await;
+        }
+        app.answered(id, result);
+    }
+
+    #[tokio::test]
+    async fn a_posted_native_button_is_observed_after_an_ax_timeout() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        app.frame(1, 1.0, jpeg(1));
+        let list = controls(1, field("AXButton", "Show details", ""));
+        *app.list.borrow_mut() = Some(list.clone());
+        let frame = app.newest().unwrap();
+        let press = Cmd { raw: "press #1".into(), what: Do::Press(1) };
+        let (did, _) = tokio::join!(
+            h.step(&press, &frame, Some(&list)),
+            answer(&app, 1, json!({"ok": false, "at": 1.2, "error": "delivery_uncertain: AXPress timed out"}))
+        );
+        assert!(did == Did::Ok);
+        assert_eq!(h.m.borrow().confirmed.len(), 1);
+        assert!(h.m.borrow().deliveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn choosing_after_escape_reports_only_the_verified_popup_on_its_original_target() {
+        for destination in ["schedule", "other-page", "other-window"] {
+            let app = Rc::new(App::new());
+            let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+            target(&app, 1);
+            let page = |seq, path, token, value, menu: Option<&str>| {
+                let (f, mut l) = editor(&app, seq, path, "", "unrelated value");
+                let layout = Rc::make_mut(&mut l);
+                layout.window_token = Some(token);
+                layout.els[2] = El { n: 25, page: true, ..field("AXPopUpButton", "Painting starts", value) };
+                if let Some(label) = menu {
+                    layout.els.push(El { n: 30, layer: "menu".into(), ..field("AXMenuItem", label, "") });
+                }
+                *app.list.borrow_mut() = Some(l.clone());
+                (f, l)
+            };
+            let (f, l) = page(1, "schedule", 7, "Thu 14", Some("Other choice"));
+            let escape = Cmd { what: Do::Keys(vec!["escape".into()]), raw: "press esc".into() };
+            let (ok, _) =
+                tokio::join!(h.line(&escape, &f, Some(&l), false), answer(&app, 1, json!({"ok":true,"at":1.1})));
+            assert!(ok);
+            let mut choose =
+                crate::lines::read(r#"choose #25 "Mon 18""#, Some(&l), (160, 120)).into_iter().map(Result::unwrap);
+            let open = choose.next().unwrap();
+            // No new AX list between Escape and the numbered popup press.
+            let (ok, _) =
+                tokio::join!(h.line(&open, &f, Some(&l), false), answer(&app, 2, json!({"ok":true,"at":1.2})));
+            assert!(ok);
+            page(2, "schedule", 7, "Thu 14", Some("Mon 18"));
+            let pick = choose.next().unwrap();
+            let host = async {
+                answer(&app, 3, json!({"ok":true,"at":2.1})).await;
+                page(3, "schedule", 7, "Mon 18", None);
+            };
+            let (ok, _) = tokio::join!(h.line(&pick, &f, Some(&l), false), host);
+            assert!(ok);
+            let path = if destination == "other-page" { destination } else { "schedule" };
+            let token = if destination == "other-window" { 8 } else { 7 };
+            let (fresh, fields) = page(4, path, token, "Mon 18", None);
+            let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+            let (status, _) =
+                tokio::join!(h.step(&save, &fresh, Some(&fields)), answer(&app, 4, json!({"ok":true,"at":4.1})));
+            assert!(status == Did::Ok);
+            let text = h.outcome(Ok(String::new())).1;
+            assert_eq!(text.contains("Painting starts = Mon 18"), destination == "schedule", "{text}");
+            assert!(!text.contains("unrelated value"));
+        }
+    }
+
+    #[tokio::test]
+    async fn numbered_room_and_option_in_separate_replies_are_verified_for_the_save_receipt() {
+        for case in ["verified", "intervening-input", "other-window", "other-page"] {
+            let app = Rc::new(App::new());
+            let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+            target(&app, 1);
+            let page = |seq, path, token, value: &str, open| {
+                let (f, mut l) = editor(&app, seq, path, "", "");
+                let layout = Rc::make_mut(&mut l);
+                layout.window_token = Some(token);
+                layout.els[2] = El { n: 15, page: true, ..field("AXPopUpButton", "Room", value) };
+                if open {
+                    layout.els.push(El { n: 30, layer: "menu".into(), ..field("AXMenuItem", "Hazel", "") });
+                }
+                *app.list.borrow_mut() = Some(l.clone());
+                (f, l)
+            };
+            let reply = |commands: Vec<Cmd>| {
+                h.model.busy.set(commands.len());
+                let (tx, rx) = mpsc::unbounded_channel();
+                for c in commands {
+                    tx.send(c).unwrap()
+                }
+                rx
+            };
+            let (f, l) = page(1, "rooms", 7, "Birch", false);
+            let open = Cmd { what: Do::Press(15), raw: "press #15".into() };
+            let inspect = Cmd { what: Do::Inspect(0, 0, 160, 120), raw: "inspect".into() };
+            tokio::join!(
+                h.run_lines(reply(vec![open, inspect]), &f, Some(&l)),
+                answer(&app, 1, json!({"ok":true,"at":1.1}))
+            );
+            h.m.borrow_mut().looks += 1;
+            let token = if case == "other-window" { 8 } else { 7 };
+            let path = if case == "other-page" { "different" } else { "rooms" };
+            let (f, l) = page(2, path, token, "Birch", true);
+            let mut id = 2;
+            if case == "intervening-input" {
+                let move_cursor = Cmd { what: Do::Move(80, 80), raw: "move 80 80".into() };
+                tokio::join!(
+                    h.run_lines(reply(vec![move_cursor]), &f, Some(&l)),
+                    answer(&app, id, json!({"ok":true,"at":2.1}))
+                );
+                id += 1;
+            }
+            let picked = Cmd { what: Do::Press(30), raw: "press #30".into() };
+            let host = async {
+                answer(&app, id, json!({"ok":true,"at":2.2})).await;
+                page(3, "rooms", 7, "Hazel", false);
+            };
+            tokio::join!(h.run_lines(reply(vec![picked]), &f, Some(&l)), host);
+            let (f, l) = page(4, "rooms", 7, "Hazel", false);
+            let save = Cmd { what: Do::Press(5), raw: "press #5".into() };
+            tokio::join!(
+                h.run_lines(reply(vec![save]), &f, Some(&l)),
+                answer(&app, id + 1, json!({"ok":true,"at":4.1}))
+            );
+            assert_eq!(h.m.borrow().deliveries.len(), 1);
+            let receipt = h.outcome(Ok(String::new())).1;
+            assert_eq!(receipt.contains("Room = Hazel"), case == "verified", "{case}: {receipt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_first_save_sends_nothing_and_keyboard_cannot_repeat_it() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let (f, list) = editor(&app, 1, "locations", "Graz", "AT");
+        let (now, current) = editor(&app, 2, "locations", "Graz", "DE");
+        assert!(h.step(&save, &f, Some(&list)).await == Did::No);
+        assert!(h.m.borrow().deliveries.is_empty() && !app.is_waiting(1));
+        let named =
+            Cmd { raw: "press Save".into(), what: Do::Late { how: "press", name: "Save".into(), text: String::new() } };
+        assert!(!h.line(&named, &f, Some(&list), false).await);
+        assert!(h.m.borrow().deliveries.is_empty() && !app.is_waiting(1));
+        let (ok, why, _) = h.outcome(Ok("Saved!".into()));
+        assert!(!ok && why.contains("was not sent") && !why.contains("Saved!"));
+        let (did, _) = tokio::join!(
+            h.step(&save, &now, Some(&current)),
+            answer(&app, 1, json!({"ok":false,"error":"stale_target: moved"}))
+        );
+        assert!(did == Did::No && h.m.borrow().deliveries.is_empty());
+        let (f, mut menu) = editor(&app, 3, "locations", "Graz", "DE");
+        Rc::make_mut(&mut menu).els[4].id = "new button".into();
+        Rc::make_mut(&mut menu).els[4].title = "Save plan".into();
+        Rc::make_mut(&mut menu).els.push(El { page: true, ..field("AXButton", "Another action", "") });
+        *app.list.borrow_mut() = Some(menu.clone());
+        let attempt = h.step(&save, &f, Some(&menu));
+        tokio::pin!(attempt);
+        tokio::select! { biased; did=&mut attempt=>assert!(did==Did::No), _=tokio::time::sleep(Duration::from_millis(30))=>panic!("sent an untracked stale Save") }
+        let (now, current) = editor(&app, 4, "locations", "Graz", "DE");
+        let (did, _) = tokio::join!(h.step(&save, &now, Some(&current)), answer(&app, 2, json!({"ok":true,"at":2.1})));
+        assert!(did == Did::Ok && h.m.borrow().unsent.is_empty());
+        let (f, list) = editor(&app, 5, "locations", "Graz", "DE");
+        h.r.borrow_mut().focus = list.get(3).cloned();
+        for what in [Do::Press(5), Do::Keys(vec!["return".into()]), Do::Type(Some(3), "Graz\n".into())] {
+            let cmd = Cmd { raw: "again".into(), what };
+            assert!(h.step(&cmd, &f, Some(&list)).await == Did::No);
+        }
+        assert_eq!(h.m.borrow().deliveries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_same_turn_field_edit_only_accounts_for_its_own_new_value() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let (f, original) = editor(&app, 1, "loc", "Grz", "AT");
+        let ty = Cmd { raw: "type #3".into(), what: Do::Type(Some(3), "Graz".into()) };
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let (did, _) = tokio::join!(h.step(&ty, &f, Some(&original)), answer(&app, 1, json!({"ok":true,"at":1.2})));
+        assert!(did == Did::Ok);
+        editor(&app, 2, "loc", "Graz", "DE");
+        assert!(h.step(&save, &f, Some(&original)).await == Did::No);
+        editor(&app, 3, "loc", "Graz", "AT");
+        let (did, _) = tokio::join!(h.step(&save, &f, Some(&original)), answer(&app, 2, json!({"ok":true,"at":3.2})));
+        assert!(did == Did::Ok && h.m.borrow().unsent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_corrected_save_needs_one_fresh_approval_and_no_leaves_other_work_available() {
+        for allow in [true, false] {
+            let app = Rc::new(App::new());
+            let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+            target(&app, 1);
+            let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+            let (f, list) = editor(&app, 1, "First", "Grz", "AT");
+            let (did, _) = tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.2})));
+            assert!(did == Did::Ok);
+            // A real visible rejection can be reported independently of persistence.
+            let (f, mut err) = editor(&app, 2, "First", "Grz", "AT");
+            let status = if allow { "Saved." } else { "Unknown city" };
+            Rc::make_mut(&mut err).els.push(El { page: true, ..field("AXStaticText", "", status) });
+            *app.list.borrow_mut() = Some(err.clone());
+            assert!(h.m.borrow().submitted_only());
+            h.observe_final_quotes(&format!("The site said “{status}”"));
+            assert!(h.m.borrow().submitted_only());
+            let from_done = h.outcome(Ok("Done".into())).1;
+            h.m.borrow_mut().deliveries[0].notes.clear();
+            let quote = Cmd { raw: "quote".into(), what: Do::Quote(status.into()) };
+            assert!(h.step(&quote, &f, Some(&err)).await == Did::Ok);
+            assert_eq!(h.outcome(Ok("Done".into())).1, from_done);
+            assert!(h.m.borrow().submitted_only());
+            assert!(!h.record_site_message("Invented reason", true));
+            if !allow {
+                let blocked = crate::lines::read(&format!("done blocked {}", json!(status)), Some(&err), (160, 120))
+                    .remove(0)
+                    .unwrap();
+                assert!(h.step(&blocked, &f, Some(&err)).await == Did::Ok);
+                assert!(!h.m.borrow().submitted_only());
+            }
+            assert!(h.outcome(Ok("Done".into())).1.contains(&format!("The editor showed “{status}”")));
+            let (f, list) = editor(&app, 3, "First", "Graz", "AT");
+            let current = WebForm::visible(&app.state.borrow(), &list).unwrap();
+            assert_eq!(h.m.borrow().deliveries[0].form.changes(&current), r#"City: "Grz" → "Graz""#);
+            let host = async {
+                answer(&app, 2, json!({"yes":allow, "at":3.1})).await;
+                if allow {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    editor(&app, 4, "First", "Graz", "AT");
+                    answer(&app, 3, json!({"ok":true,"at":4.2})).await;
+                }
+            };
+            let (did, _) = tokio::join!(h.step(&save, &f, Some(&list)), host);
+            assert!((did == Did::Ok) == allow && h.r.borrow().t.over.is_none());
+            assert!(h.step(&save, &f, Some(&list)).await == Did::No);
+            let (f, list) = editor(&app, 5, "Second", "Bern", "CH");
+            let (did, _) = tokio::join!(
+                h.step(&save, &f, Some(&list)),
+                answer(&app, if allow { 4 } else { 3 }, json!({"ok":true,"at":4.2}))
+            );
+            assert!(did == Did::Ok);
+            let (ok, text, _) = h.outcome(Ok("All records saved.".into()));
+            assert!(!ok && text.contains("First") && text.contains("Second") && text.contains(status));
+            assert_eq!(text.contains("declined"), !allow);
+            assert!(!text.contains("All records saved."));
+            let (ok, text, cells) = h.outcome(Ok("```tsv\na\tb\n```".into()));
+            assert!(!ok && text.contains("unverified") && cells.as_deref() == Some("a\tb") && !text.contains('`'));
+        }
+    }
+
+    #[tokio::test]
+    async fn new_contact_reports_typed_identity_and_only_the_visible_status_quoted_by_the_planner() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let (f, before) = editor(&app, 1, "new", "", "");
+        // Two verified Types in one planned batch, with no new AX read between them.
+        for (id, n, name) in [(1, 3, "Quill"), (2, 4, "Testperson")] {
+            let ty = Cmd { raw: format!("type #{n}"), what: Do::Type(Some(n), name.into()) };
+            tokio::join!(h.step(&ty, &f, Some(&before)), answer(&app, id, json!({"ok":true,"at":1.2})));
+        }
+        let (filled, fields) = editor(&app, 2, "new", "Quill", "Testperson");
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        tokio::join!(h.step(&save, &filled, Some(&fields)), answer(&app, 3, json!({"ok":true,"at":2.1})));
+        let (_, mut after) = editor(&app, 3, "contacts", "", "");
+        Rc::make_mut(&mut after).els = vec![
+            field("AXTextField", "Address and search bar", "https://inventory.test/contacts"),
+            El { page: true, ..field("AXStaticText", "", "Created New Contact!") },
+        ];
+        *app.list.borrow_mut() = Some(after.clone());
+        let planner =
+            "Saved Quill. The site confirms “Created New Contact!” and lists the contact. It also says “Invented”.";
+        h.m.borrow_mut().quotes.push(Quote { text: "Created New Contact!".into(), url: None });
+        h.observe_final_quotes(planner);
+        let (ok, text, _) = h.outcome(Ok(planner.into()));
+        assert!(!ok && h.m.borrow().submitted_only());
+        assert!(
+            text.contains("City = Quill")
+                && text.contains("Country = Testperson")
+                && text.contains("Observed on screen: Created New Contact!")
+        );
+        assert_eq!(text.matches("Created New Contact!").count(), 1);
+        assert!(!text.contains("Invented") && !text.contains("lists the contact"));
+        Rc::make_mut(&mut after).window_token = Some(8);
+        *app.list.borrow_mut() = Some(after);
+        h.m.borrow_mut().seen_notes.clear();
+        h.m.borrow_mut().quotes.clear();
+        h.observe_final_quotes(planner);
+        assert!(!h.outcome(Ok(planner.into())).1.contains("Created New Contact!"));
+        let m = &mut *h.m.borrow_mut();
+        m.deliveries[0].observation = Some("Unidentified linked page showed a different value.".into());
+        assert!(m.submitted_only());
+        m.deliveries[0].observation = None;
+        m.deliveries[0].acknowledged = false;
+        assert!(!m.submitted_only());
+    }
+
+    #[tokio::test]
+    async fn another_editor_at_the_same_address_requires_visible_navigation_and_approval() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let editor_page = |seq, title: &str| {
+            let (f, mut l) = editor(&app, seq, "work", "Rome", "IT");
+            Rc::make_mut(&mut l).els[1].value = title.into();
+            Rc::make_mut(&mut l).els.push(El { n: 7, page: true, ..field("AXLink", "Second job", "") });
+            *app.list.borrow_mut() = Some(l.clone());
+            (f, l)
+        };
+        let (first, a) = editor_page(1, "First job");
+        tokio::join!(h.step(&save, &first, Some(&a)), answer(&app, 1, json!({"ok":true,"at":1.2})));
+        let (second, b) = editor_page(2, "Second job");
+        assert!(h.step(&save, &second, Some(&b)).await == Did::No);
+        assert!(h.outcome(Ok("Done".into())).1.contains("Second job"));
+        let (first, mut a) = editor_page(3, "First job");
+        Rc::make_mut(&mut a).els[2].value = "Milan".into();
+        *app.list.borrow_mut() = Some(a.clone());
+        let (no, _) = tokio::join!(h.step(&save, &first, Some(&a)), answer(&app, 2, json!({"yes":false,"at":3.1})));
+        assert!(no == Did::No);
+        let (first, a) = editor_page(4, "First job");
+        let nav = Cmd { raw: "press #7".into(), what: Do::Press(7) };
+        tokio::join!(h.step(&nav, &first, Some(&a)), answer(&app, 3, json!({"ok":true,"at":4.2})));
+        let (second, b) = editor_page(5, "Second job");
+        let host = async {
+            answer(&app, 4, json!({"yes":true,"at":5.1})).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            editor_page(6, "Second job");
+            answer(&app, 5, json!({"ok":true,"at":6.2})).await;
+        };
+        let (did, _) = tokio::join!(h.step(&save, &second, Some(&b)), host);
+        {
+            let m = h.m.borrow();
+            assert!(
+                did == Did::Ok
+                    && m.deliveries.len() == 2
+                    && m.unsent.iter().all(|u| u.reason == UnsentReason::Declined)
+            );
+        }
+        assert!(h.step(&save, &second, Some(&b)).await == Did::No);
+        assert!(h.m.borrow().deliveries[1].additional);
+        assert!(h.outcome(Ok("Done".into())).1.contains("You declined another submission of"));
+    }
+
+    #[tokio::test]
+    async fn a_linked_conflict_is_reported_and_only_a_new_task_can_resend_the_identical_values() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        h.m.borrow_mut().tell("Change Rome to Graz", false);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let ty = Cmd { raw: "type #3".into(), what: Do::Type(Some(3), "Graz".into()) };
+        let (f, list) = editor(&app, 1, "work", "Rome", "IT");
+        tokio::join!(h.step(&ty, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        let (f, list) = editor(&app, 2, "work", "Graz", "IT");
+        tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, 2, json!({"ok":true,"at":2.1})));
+
+        let (f, mut list) = editor(&app, 3, "work", "Graz", "IT");
+        Rc::make_mut(&mut list).els.push(El { n: 7, page: true, ..field("AXLink", "Read summary", "") });
+        *app.list.borrow_mut() = Some(list.clone());
+        let link = Cmd { raw: "press #7".into(), what: Do::Press(7) };
+        tokio::join!(h.step(&link, &f, Some(&list)), answer(&app, 3, json!({"ok":true,"at":3.1})));
+        let (f, mut view) = editor(&app, 4, "work#summary", "", "");
+        Rc::make_mut(&mut view).els.truncate(2);
+        Rc::make_mut(&mut view).els[1].value = "My travel plan".into();
+        Rc::make_mut(&mut view).els.push(El { page: true, ..field("AXStaticText", "City", "Rome") });
+        *app.list.borrow_mut() = Some(view.clone());
+        h.see_linked_page(&f, Some(&view));
+        let (f, list) = editor(&app, 5, "work", "Graz", "IT");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), h.step(&save, &f, Some(&list)))
+                .await
+                .is_ok_and(|did| did == Did::No)
+        );
+        assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 3);
+        let (_, receipt, _) = h.outcome(Ok("".into()));
+        for expected in
+            ["My travel plan", "Rome", "Graz", "differing", "Check the app before asking Hansom to save again"]
+        {
+            assert!(receipt.contains(expected), "{receipt}");
+        }
+        assert!(h.m.borrow().submitted_only()); // A linked page alone cannot establish storage failure.
+        h.m.borrow_mut().answer = Some((false, receipt));
+        h.m.borrow_mut().tell("I checked the app; save Graz again.", false);
+        h.rest();
+        target(&app, 6);
+        let rotated = |seq| {
+            let (f, mut l) = editor(&app, seq, "work", "Graz", "IT");
+            Rc::make_mut(&mut l).window_token = Some(8);
+            *app.list.borrow_mut() = Some(l.clone());
+            (f, l)
+        };
+        let (f, list) = rotated(6);
+        let host = async {
+            answer(&app, 4, json!({"yes":true,"at":6.2})).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rotated(7);
+            answer(&app, 5, json!({"ok":true,"at":7.1})).await;
+        };
+        let (did, _) = tokio::join!(h.step(&save, &f, Some(&list)), host);
+        assert!(did == Did::Ok && h.m.borrow().deliveries.len() == 1);
+        let wire = app.sent_run.borrow();
+        let run = wire.as_ref().unwrap();
+        assert_eq!((&run["confirmed"], &run["window_token"], &run["frame_seq"]), (&json!(true), &json!(8), &json!(7)));
+    }
+
+    #[tokio::test]
+    async fn a_readback_cannot_repeat_the_last_submission_without_fresh_consent() {
+        for allow in [false, true] {
+            let app = Rc::new(App::new());
+            let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+            target(&app, 1);
+            h.m.borrow_mut().tell("Save this travel plan.", false);
+            let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+            let (f, l) = editor(&app, 1, "work", "Graz", "AT");
+            tokio::join!(h.step(&save, &f, Some(&l)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+            let (ok, receipt, _) = h.outcome(Ok(String::new()));
+            h.m.borrow_mut().answer = Some((ok, receipt));
+            h.m.borrow_mut().tell("Just read back the values. Do not save again.", false);
+            h.rest();
+            target(&app, 2);
+            let page = |seq, id: &str| {
+                let (f, mut l) = editor(&app, seq, "work", "Graz", "AT");
+                let list = Rc::make_mut(&mut l);
+                list.window_token = Some(8);
+                list.els[4].id = id.into();
+                *app.list.borrow_mut() = Some(l.clone());
+                (f, l)
+            };
+            let (f, l) = page(2, "reloaded");
+            let host = async {
+                answer(&app, 2, json!({"yes":allow,"at":4.1})).await;
+                if allow {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    page(3, "reloaded"); // In-flight frame captured before Yes.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    assert!(!app.is_waiting(3));
+                    page(5, "changed-after-approval");
+                }
+            };
+            let (did, _) = tokio::join!(h.step(&save, &f, Some(&l)), host);
+            assert!(did == Did::No && h.m.borrow().deliveries.is_empty());
+            let (f, l) = page(6, "reloaded");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), h.step(&save, &f, Some(&l)))
+                    .await
+                    .is_ok_and(|did| did == Did::No)
+            );
+            assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 1);
+            let (_, receipt, _) = h.outcome(Ok("Saved".into()));
+            assert!(receipt.contains(if allow { "was not sent" } else { "You declined" }));
+            assert!(!receipt.contains("Pressed"));
+            *h.m.borrow_mut() = Memory::after(Vec::new());
+            h.m.borrow_mut().tell("Save this in a new conversation.", false);
+            let (did, _) = tokio::join!(h.step(&save, &f, Some(&l)), answer(&app, 3, json!({"ok":true,"at":6.1})));
+            assert!(did == Did::Ok);
+            assert_eq!(app.sent_run.borrow().as_ref().unwrap()["confirmed"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_return_to_an_edited_record_can_submit_changed_values() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        h.m.borrow_mut().tell("Set North to Rome, South to Venice, then change North to Milan.", false);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let nav = Cmd { raw: "press #7".into(), what: Do::Press(7) };
+        let page = |seq, title: &str, city: &str, dest: &str| {
+            let (f, mut l) = editor(&app, seq, "work", city, "IT");
+            Rc::make_mut(&mut l).els[1].value = title.into();
+            Rc::make_mut(&mut l).els[2].id = format!("city-{title}");
+            Rc::make_mut(&mut l).els[4].id = format!("save-{title}");
+            Rc::make_mut(&mut l).els.push(El { n: 7, page: true, ..field("AXLink", dest, "") });
+            *app.list.borrow_mut() = Some(l.clone());
+            (f, l)
+        };
+        let (f, l) = page(1, "North", "Rome", "South");
+        tokio::join!(h.step(&save, &f, Some(&l)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        tokio::join!(h.step(&nav, &f, Some(&l)), answer(&app, 2, json!({"ok":true,"at":1.2})));
+        let (f, l) = page(2, "South", "Venice", "North");
+        let host = async {
+            answer(&app, 3, json!({"yes":true,"at":2.2})).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            page(3, "South", "Venice", "North");
+            answer(&app, 4, json!({"ok":true,"at":3.1})).await;
+        };
+        let (did, _) = tokio::join!(h.step(&save, &f, Some(&l)), host);
+        assert!(did == Did::Ok);
+        let (f, l) = page(4, "South", "Venice", "North");
+        tokio::join!(h.step(&nav, &f, Some(&l)), answer(&app, 5, json!({"ok":true,"at":4.1})));
+        let (f, l) = page(5, "North", "Rome", "South");
+        let edit = Cmd { raw: "type #3 Milan".into(), what: Do::Type(Some(3), "Milan".into()) };
+        tokio::join!(h.step(&edit, &f, Some(&l)), answer(&app, 6, json!({"ok":true,"at":5.1})));
+        let (f, l) = page(6, "North", "Milan", "South");
+        assert_eq!(h.m.borrow().deliveries[1].linked_editor.as_deref(), Some("North"));
+        let host = async {
+            answer(&app, 7, json!({"yes":true,"at":6.2})).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            page(7, "North", "Milan", "South");
+            answer(&app, 8, json!({"ok":true,"at":7.1})).await;
+        };
+        let (did, _) = tokio::join!(h.step(&save, &f, Some(&l)), host);
+        assert!(did == Did::Ok);
+        let (f, l) = page(8, "North", "Milan", "South");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), h.step(&save, &f, Some(&l)))
+                .await
+                .is_ok_and(|did| did == Did::No)
+        );
+        let m = h.m.borrow();
+        assert_eq!(app.sent_run.borrow().as_ref().unwrap()["id"], 8);
+        assert_eq!(m.deliveries.len(), 3);
+        assert!(m.unsent.is_empty() && m.submitted_only());
+        let receipt = h.outcome(Ok(String::new())).1;
+        assert!(receipt.contains("Milan"));
+    }
+
+    #[tokio::test]
+    async fn a_new_task_clears_receipts_partial_notes_and_cells() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        h.m.borrow_mut().tell("First task", false);
+        let (f, l) = editor(&app, 1, "project", "Graz", "AT");
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        tokio::join!(h.step(&save, &f, Some(&l)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        {
+            let mut m = h.m.borrow_mut();
+            let form = m.deliveries[0].form.clone();
+            m.unsent.push(Unsent { form, reason: UnsentReason::Stale });
+            m.seen_notes.push("old quote".into());
+            m.notes.push("a calculated answer".into());
+        }
+        assert!(!h.outcome(Ok("Done".into())).1.contains("a calculated answer"));
+        let cmd = Cmd { raw: "done result".into(), what: Do::Result("Saved!".into()) };
+        assert!(h.step(&cmd, &f, Some(&l)).await == Did::Ok);
+        let (_, answer, _) = h.outcome(Ok("Saved!".into()));
+        assert!(!answer.contains("Saved!") && answer.contains("was not sent") && answer.contains("omitted"));
+        assert!(answer.ends_with("Storage is unverified. Check the app before asking Hansom to save again."));
+        let mut m = h.m.borrow_mut();
+        m.answer = Some((false, "Previous delivery".into()));
+        m.answer_cells = Some("old cells".into());
+        m.submitted = true;
+        m.tell("Second task", false);
+        assert!(
+            m.unsent.is_empty()
+                && m.deliveries.is_empty()
+                && m.seen_notes.is_empty()
+                && m.answer_cells.is_none()
+                && !m.submitted
+        );
+        drop(m);
+        assert_eq!(h.outcome(Ok("Second answer".into())), (true, "Second answer".into(), None));
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_matching_frame_captured_before_yes_cannot_send_the_correction() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let (f, first) = editor(&app, 1, "work", "Rme", "IT");
+        tokio::join!(h.step(&save, &f, Some(&first)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        let (f, changed) = editor(&app, 2, "work", "Rome", "IT");
+        let host = async {
+            answer(&app, 2, json!({"yes":true,"at":9.5})).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            editor(&app, 3, "work", "Rome", "IT"); // arrives late but predates the decision
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!app.is_waiting(3));
+            editor(&app, 10, "work", "Rome", "DE"); // the first post-Yes picture shows a different value
+        };
+        let (did, _) = tokio::join!(h.step(&save, &f, Some(&changed)), host);
+        assert!(did == Did::No && h.m.borrow().deliveries.len() == 1 && !app.is_waiting(3));
+        let (f, same) = editor(&app, 11, "work", "Rome", "IT");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), h.step(&save, &f, Some(&same)))
+                .await
+                .is_ok_and(|did| did == Did::No),
+            "asked again for the same already approved, unsent values"
+        );
+        assert_eq!(h.m.borrow().unsent.len(), 1);
+        assert!(h.outcome(Ok("Saved".into())).1.contains("An approved additional"));
+        let (f, different) = editor(&app, 12, "work", "Florence", "IT");
+        let (did, _) =
+            tokio::join!(h.step(&save, &f, Some(&different)), answer(&app, 3, json!({"yes":false,"at":12.1})));
+        assert!(did == Did::No);
+    }
+
+    #[tokio::test]
+    async fn redrawing_the_same_save_action_cannot_dispatch_a_second_first_save() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let (f, first) = editor(&app, 1, "work", "Rome", "IT");
+        tokio::join!(h.step(&save, &f, Some(&first)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        let (f, mut redraw) = editor(&app, 2, "work", "Rome", "IT");
+        Rc::make_mut(&mut redraw).els[4].id = "rerendered-button".into();
+        Rc::make_mut(&mut redraw).els[4].title = "Save plan".into();
+        *app.list.borrow_mut() = Some(redraw.clone());
+        let attempt = h.step(&save, &f, Some(&redraw));
+        tokio::pin!(attempt);
+        tokio::select! { biased; did=&mut attempt=>assert!(did==Did::No), _=tokio::time::sleep(Duration::from_millis(30))=>panic!("duplicate native action was queued") }
+        assert_eq!(h.m.borrow().deliveries.len(), 1);
+        assert_eq!(h.m.borrow().unsent.len(), 1);
+        assert!(!h.m.borrow().submitted_only());
+        assert!(h.outcome(Ok("Saved".into())).1.contains("was not sent"));
+    }
+
+    #[tokio::test]
+    async fn three_distinct_submissions_can_be_approved_without_resending_an_earlier_one() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let (f, list) = editor(&app, 1, "create", "North", "AT");
+        tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        for (seq, name) in [(2, "South"), (4, "West"), (6, "East")] {
+            let (f, list) = editor(&app, seq, "create", name, "AT");
+            let host = async {
+                answer(&app, seq as u64, json!({"yes":true,"at":seq as f64+0.1})).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                editor(&app, seq + 1, "create", name, "AT");
+                answer(&app, seq as u64 + 1, json!({"ok":true,"at":(seq+1) as f64+0.1})).await;
+            };
+            let (did, _) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(h.step(&save, &f, Some(&list)), host)
+            })
+            .await
+            .unwrap();
+            assert!(did == Did::Ok);
+        }
+        for (seq, name) in [(8, "North"), (9, "South"), (10, "West"), (11, "East")] {
+            let (f, list) = editor(&app, seq, "create", name, "AT");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), h.step(&save, &f, Some(&list)))
+                    .await
+                    .is_ok_and(|did| did == Did::No)
+            );
+        }
+        assert_eq!(h.m.borrow().deliveries.len(), 4);
+        assert!(h.m.borrow().submitted_only());
+    }
+
+    #[tokio::test]
+    async fn both_declined_save_proposals_stay_declined() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        let link = Cmd { raw: "press #7".into(), what: Do::Press(7) };
+        let page = |seq, title: &str, next: &str| {
+            let (f, mut list) = editor(&app, seq, "work", "Graz", "AT");
+            let controls = &mut Rc::make_mut(&mut list).els;
+            controls[1].value = title.into();
+            controls.push(El { n: 7, page: true, ..field("AXLink", next, "") });
+            *app.list.borrow_mut() = Some(list.clone());
+            (f, list)
+        };
+        let (f, list) = page(1, "North", "South");
+        tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        for (seq, id, name, revisit) in
+            [(2, 2, "South", false), (4, 4, "West", false), (6, 6, "South", true), (8, 7, "West", true)]
+        {
+            let (f, list) = page(seq, "North", name);
+            let (did, _) =
+                tokio::join!(h.step(&link, &f, Some(&list)), answer(&app, id, json!({"ok":true,"at":seq as f64+0.1})));
+            assert!(did == Did::Ok);
+            let (f, list) = page(seq + 1, name, "North");
+            if revisit {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), h.step(&save, &f, Some(&list)))
+                        .await
+                        .is_ok_and(|did| did == Did::No)
+                );
+            } else {
+                let (did, _) = tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, id + 1, json!({"yes":false})));
+                assert!(did == Did::No);
+            }
+        }
+        assert_eq!(h.m.borrow().unsent.iter().filter(|u| u.reason == UnsentReason::Declined).count(), 2);
+        assert_eq!(h.m.borrow().deliveries.len(), 1);
+        let receipt = h.outcome(Ok("Saved".into())).1;
+        assert!(receipt.contains("South") && receipt.contains("West"));
+    }
+
+    #[tokio::test]
+    async fn a_second_post_yes_list_cannot_dispatch_from_an_unvalidated_first_list() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let page = |seq, city: &str, x, number| {
+            let (f, mut list) = editor(&app, seq, "work", city, "AT");
+            Rc::make_mut(&mut list).els[4].x = x;
+            Rc::make_mut(&mut list).els[4].n = number;
+            Rc::make_mut(&mut list).table = format!("test-{seq}");
+            *app.list.borrow_mut() = Some(list.clone());
+            (f, list)
+        };
+        let (f, list) = page(1, "North", 80, 5);
+        let press = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        tokio::join!(h.step(&press, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        let (f, list) = page(2, "South", 80, 5);
+        let click =
+            Cmd { raw: "click 82 21".into(), what: Do::Click { x: 82, y: 21, button: "left".into(), count: 1 } };
+        let host = async {
+            answer(&app, 2, json!({"yes":true,"at":2.1})).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let (_, first) = page(100, "North", 110, 7); // Wrong approved values and no Save at the planned point.
+            assert!(first.at(82, 21).is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (_, second) = page(101, "South", 80, 8); // Now both the spot and values match.
+            assert_eq!(second.at(82, 21).unwrap().n, 8);
+            answer(&app, 3, json!({"ok":true,"at":101.1})).await;
+        };
+        let (did, _) = tokio::join!(h.step(&click, &f, Some(&list)), host);
+        assert!(did == Did::Ok);
+        let sent = app.sent_run.take().unwrap();
+        assert_eq!(
+            (&sent["frame_seq"], &sent["table"], &sent["n"], &sent["do"]),
+            (&json!(101), &json!("test-101"), &json!(8), &json!("press"))
+        );
+    }
+
+    #[tokio::test]
+    async fn change_during_correction_approval_does_not_send() {
+        for change in ["field", "title", "window", "mixed"] {
+            let app = Rc::new(App::new());
+            let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+            target(&app, 1);
+            let save = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+            let (f, list) = editor(&app, 1, "loc", "Grz", "AT");
+            tokio::join!(h.step(&save, &f, Some(&list)), answer(&app, 1, json!({"ok":true,"at":1.2})));
+            let (f, list) = editor(&app, 2, "loc", "Graz", "AT");
+            let host = async {
+                while !app.is_waiting(2) {
+                    tokio::task::yield_now().await;
+                }
+                let (_, mut changed) = editor(&app, 3, "loc", "Graz", if change == "field" { "DE" } else { "AT" });
+                match change {
+                    "title" => Rc::make_mut(&mut changed).els[1].value = "Other record".into(),
+                    "window" => Rc::make_mut(&mut changed).window_token = Some(8),
+                    "mixed" => Rc::make_mut(&mut changed).window_token = None,
+                    _ => {}
+                }
+                *app.list.borrow_mut() = Some(changed);
+                app.answered(2, json!({"yes":true,"at":2.1}));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let mut latest = (*app.list.borrow().clone().unwrap()).clone();
+                latest.frame_seq = 4;
+                app.frame(4, 4.0, jpeg(4));
+                *app.list.borrow_mut() = Some(Rc::new(latest));
+            };
+            let (did, _) = tokio::join!(h.step(&save, &f, Some(&list)), host);
+            assert!(did == Did::No && h.m.borrow().deliveries.len() == 1 && h.m.borrow().unsent.len() == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn calculating_a_value_needs_no_saved_record() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        app.frame(1, 1.0, jpeg(1));
+        let f = app.newest().unwrap();
+        let mut list = controls(1, El::default());
+        Rc::make_mut(&mut list).els = vec![
+            field("AXTextField", "Address and search bar", "https://units.example/convert"),
+            El { n: 2, page: true, ..field("AXTextField", "Miles", "5") },
+            El { n: 3, page: true, ..field("AXButton", "Calculate", "") },
+        ];
+        *app.list.borrow_mut() = Some(list.clone());
+        let ty = Cmd { raw: "type #2".into(), what: Do::Type(Some(2), "5".into()) };
+        let press = Cmd { raw: "press #3".into(), what: Do::Press(3) };
+        let desktop = async {
+            for id in 1..=2 {
+                while !app.is_waiting(id) {
+                    tokio::task::yield_now().await;
+                }
+                app.answered(id, json!({"ok":true,"at":1.5}));
+            }
+        };
+        let actions = async {
+            assert!(h.step(&ty, &f, Some(&list)).await == Did::Ok);
+            assert!(h.step(&press, &f, Some(&list)).await == Did::Ok);
+        };
+        tokio::join!(actions, desktop);
+        let mut result = (*list).clone();
+        result.frame_seq = 2;
+        result.els.push(El { page: true, ..field("AXStaticText", "", "8.05 km") });
+        let result = Rc::new(result);
+        app.frame(2, 2.0, jpeg(2));
+        *app.list.borrow_mut() = Some(result.clone());
+        let done = Cmd { raw: "done".into(), what: Do::Done("8.05 km".into()) };
+        assert!(h.step(&done, &app.newest().unwrap(), Some(&result)).await == Did::Ok);
+        assert_eq!(h.r.borrow().t.done.as_deref(), Some("8.05 km"));
+        assert!(h.m.borrow().deliveries.is_empty());
+        let mut earlier = (*list).clone();
+        earlier.els[0].value = "https://inventory.test/settings".into();
+        earlier.els[2].title = "Save".into();
+        let form = WebForm::visible(&app.state.borrow(), &earlier).unwrap();
+        h.m.borrow_mut().deliveries.push(Delivery {
+            form,
+            acknowledged: true,
+            posted: None,
+            additional: false,
+            target: Some(1),
+            linked_editor: None,
+            notes: Vec::new(),
+            blocked: false,
+            observation: None,
+        });
+        assert!(h.step(&done, &app.newest().unwrap(), Some(&result)).await == Did::Ok);
+        let extra = Cmd { raw: "done result".into(), what: Do::Result("8.05 km".into()) };
+        assert!(h.step(&extra, &app.newest().unwrap(), Some(&result)).await == Did::Ok);
+        let (ok, outcome, _) = h.outcome(Ok("8.05 km".into()));
+        assert!(!ok && outcome.contains("8.05 km") && outcome.contains("unverified"));
+        h.r.borrow_mut().t = Turn::default();
+        let absent = "14.496 km";
+        let derived = Cmd { raw: "done result".into(), what: Do::Result(absent.into()) };
+        assert!(h.step(&derived, &app.newest().unwrap(), Some(&result)).await == Did::Ok);
+        let (_, outcome, _) = h.outcome(Ok(absent.into()));
+        assert!(!outcome.contains(absent) && outcome.contains("could not be verified"));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_save_preserves_a_separate_observed_result() {
+        let app = Rc::new(App::new());
+        let h = Harness::new(app.clone(), Settings::default(), Memory::default());
+        target(&app, 1);
+        let (f, edit) = editor(&app, 1, "form", "Quill", "AT");
+        let cmd = |s: &str| crate::lines::read(s, None, (160, 120)).remove(0).unwrap();
+        let reason = "This contact already exists.";
+        // On an ordinary task, the supplied reason remains the answer.
+        let done = cmd(&format!("done blocked {}", json!(reason)));
+        assert!(h.step(&done, &f, Some(&edit)).await == Did::Ok);
+        assert_eq!(h.r.borrow().t.done.as_deref(), Some(reason));
+        h.r.borrow_mut().t = Turn::default();
+        let press = Cmd { raw: "press #5".into(), what: Do::Press(5) };
+        tokio::join!(h.step(&press, &f, Some(&edit)), answer(&app, 1, json!({"ok":true,"at":1.1})));
+        let (f, mut err) = editor(&app, 2, "form", "Quill", "AT");
+        Rc::make_mut(&mut err).els.push(El { page: true, ..field("AXStaticText", "", reason) });
+        *app.list.borrow_mut() = Some(err.clone());
+        let blocked = cmd(&format!("blocked {}", json!(reason)));
+        assert!(h.step(&blocked, &f, Some(&err)).await == Did::Ok);
+        assert!(h.r.borrow().t.done.is_none() && !h.m.borrow().submitted_only());
+
+        let (f, mut other) = editor(&app, 3, "directory", "", "");
+        for text in ["Carson", "Gross", "carson@example.comz", "Draft exported"] {
+            Rc::make_mut(&mut other).els.push(El { page: true, ..field("AXStaticText", "", text) });
+        }
+        *app.list.borrow_mut() = Some(other.clone());
+        let evidence = "Carson\nGross\ncarson@example.comz\nDraft exported";
+        assert!(h.step(&cmd(&format!("done result {}", json!(evidence))), &f, Some(&other)).await == Did::Ok);
+        let (ok, receipt, _) = h.outcome(Ok(evidence.into()));
+        assert!(!ok && !h.m.borrow().submitted_only() && receipt.contains(reason));
+        for value in evidence.lines() {
+            assert!(receipt.contains(&format!("Observed on screen: {value}")));
+        }
+        let cells = "Carson\tGross\r\n  ";
+        assert!(h.step(&cmd(&format!("done cells {}", json!(cells))), &f, Some(&other)).await == Did::Ok);
+        let (ok, receipt, literal) = h.outcome(Ok(h.r.borrow().t.done.clone().unwrap()));
+        assert!(!ok && !h.m.borrow().submitted_only() && receipt.contains(reason));
+        assert_eq!(literal.as_deref(), Some(cells));
+    }
+
     #[test]
     fn field_evidence_is_local_and_only_claims_an_observed_value() {
         let app = Rc::new(App::new());
@@ -2642,7 +4233,6 @@ mod tests {
             ("AXTextField", "API key", "secret"),
             ("AXTextField", "Search", "query"),
             ("AXTextArea", "Body", "old paragraph"),
-            ("AXTextField", "Quantity", ""),
             ("AXTextField", "Quantity", "replacement"),
         ] {
             let list = controls(1, field(role, label, value));
@@ -2821,6 +4411,22 @@ mod tests {
             ["[3-2]", "[2-2]", "[0–2]", "[2–9]", "[2, 2020-2026]", "[1–99999999999999999999]", "```tsv\n[2–3]\n```"]
         {
             assert_eq!(body(text), text);
+        }
+    }
+
+    #[test]
+    fn followups_distinguish_submission_from_an_error() {
+        for (submitted, expected) in [(true, "submitted: Save receipt"), (false, "a problem: Save receipt")] {
+            let mut m = Memory {
+                task: "First task".into(),
+                submitted,
+                answer: Some((false, "Save receipt".into())),
+                answer_cells: Some("private cells".into()),
+                ..Memory::default()
+            };
+            m.tell("What happened?", false);
+            assert_eq!(m.earlier[0].1, expected);
+            assert!(!m.submitted && m.answer_cells.is_none());
         }
     }
 

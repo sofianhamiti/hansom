@@ -152,9 +152,9 @@ struct AXNode {
         return AXUIElementCopyActionNames(element, &names) == .success && (names as? [String])?.contains(kAXPressAction) == true
     }
 
-    /// An app that got the press but did not answer in time (it shows a
-    /// dialog and waits) counts as pressed: pressing again would do it twice.
-    func press() -> Bool { [.success, .cannotComplete].contains(AXUIElementPerformAction(element, kAXPressAction as CFString)) }
+    func pressResult() -> AXError { AXUIElementPerformAction(element, kAXPressAction as CFString) }
+    /// Lifecycle callers avoid a second activation even when the app did not answer in time.
+    func press() -> Bool { [.success, .cannotComplete].contains(pressResult()) }
     func same(_ other: AXNode) -> Bool { CFEqual(element, other.element) }
     func set(_ name: String, _ value: CFTypeRef) -> Bool { AXUIElementSetAttributeValue(element, name as CFString, value) == .success }
 

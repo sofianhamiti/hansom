@@ -37,8 +37,9 @@ extension BarTests {
         }
     }
 
-    @Test func aCorrectionByVoiceChangesTheTask() async throws {
+    @Test(arguments: [true, false]) func aCorrectionByVoiceChangesTheTask(delayedEditor: Bool) async throws {
         let run = Run()
+        run.bar.delaysEditor = delayedEditor
         try await run.settle()
         #expect(!run.worker.composing())
         run.bar.hold()
@@ -50,8 +51,9 @@ extension BarTests {
         run.bar.release()
         try await run.until { run.bar.model.redirect?.left != nil }
         #expect(run.bar.model.text == "no, the blue one" && run.bar.model.redirect?.left == Redirect.moment && !run.sent)  // there to read first
+        let began = now()
         try await run.until { run.sent }
-        #expect(run.sent && run.bar.model.redirect == nil)
+        #expect(run.sent && run.bar.model.redirect == nil && now() - began >= Double(Redirect.moment) - 0.1)
     }
 
     @Test func returnSendsACorrectionAtOnce() async throws {

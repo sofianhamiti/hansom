@@ -9,6 +9,8 @@ final class UserInput {
     var told: (Act, CGEvent) -> Void = { _, _ in }
     /// Hansom's own shortcuts.
     var ours: () -> [Shortcut?] = { [] }
+    /// The question panel handles its own Return and Escape in AppKit.
+    var questionKey: (CGEvent) -> Bool = { _ in false }
     /// The pointer moved, by the user's hand or by Hansom.
     var pointed: (_ byUser: Bool) -> Void = { _ in }
     private var tap: CFMachPort?
@@ -45,6 +47,8 @@ final class UserInput {
         /// Hansom moved the pointer: where the user's hand began says nothing any more.
         mutating func jumped() { move.last = -.infinity }
 
+        mutating func clearEscape() { escape = -.infinity }
+
         mutating func act(_ type: CGEventType, key: Int64, flags: CGEventFlags, to: CGPoint, at time: Double) -> Act? {
             switch type {
             case .mouseMoved:
@@ -77,19 +81,29 @@ final class UserInput {
                 me.tap.map { CGEvent.tapEnable(tap: $0, enable: true) }
                 return Unmanaged.passUnretained(event)
             }
-            let byUser = event.getIntegerValueField(.eventSourceUserData) != Hands.tag
-            if type == .mouseMoved { me.pointed(byUser) }
-            if type == .mouseMoved || type == .leftMouseDown, !byUser { me.rule.jumped() }
-            if byUser { me.noteSwitch(type, event) }
-            if byUser, type.rawValue != UserInput.swipe, let act = me.rule.act(type, key: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags, to: event.location, at: now()) {
-                me.told(act == .typed && NSEvent(cgEvent: event).map { me.ours().contains(Shortcut($0)) } == true ? .acted : act, event)
-            }
+            me.receive(type, event)
             return Unmanaged.passUnretained(event)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
         guard let made else { return false }
         (tap, source) = (made, CFMachPortCreateRunLoopSource(nil, made, 0))
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         return true
+    }
+
+    func receive(_ type: CGEventType, _ event: CGEvent) {
+        let byUser = event.getIntegerValueField(.eventSourceUserData) != Hands.tag
+        if type == .mouseMoved { pointed(byUser) }
+        if type == .mouseMoved || type == .leftMouseDown, !byUser { rule.jumped() }
+        if byUser { noteSwitch(type, event) }
+        if byUser, type == .keyDown, questionKey(event) {
+            rule.clearEscape()
+            return
+        }
+        if type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53,
+           event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return }
+        if byUser, type.rawValue != UserInput.swipe, let act = rule.act(type, key: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags, to: event.location, at: now()) {
+            told(act == .typed && NSEvent(cgEvent: event).map { self.ours().contains(Shortcut($0)) } == true ? .acted : act, event)
+        }
     }
 
     /// Fingers that swipe to another desktop. It has no name in the headers.

@@ -77,7 +77,14 @@ final class HostSession {
 
     var expired: Bool { clock() >= expires }
     var ended: Bool { expired || lock.withLock { revoked } }
-    func approve() { lock.withLock { if !revoked { approved = true } } }
+    @discardableResult func approve() -> Bool {
+        guard permitted(), !expired, surface.current() else { return false }
+        return lock.withLock {
+            guard !revoked else { return false }
+            approved = true
+            return true
+        }
+    }
     func revoke() { lock.withLock { revoked = true } }
 
     private func check() throws {

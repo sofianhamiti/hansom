@@ -245,6 +245,7 @@ pub fn is_address(name: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct List {
+    pub window_token: Option<u64>,
     pub pointed: Option<i64>,
     pub table: String,
     pub frame_seq: i64,
@@ -270,6 +271,8 @@ struct Offscreen {
 #[derive(Deserialize)]
 pub struct ListMessage {
     #[serde(default)]
+    pub window_token: Option<u64>,
+    #[serde(default)]
     pub pointed: Option<i64>,
     pub table: String,
     pub frame_seq: i64,
@@ -289,6 +292,7 @@ impl ListMessage {
         let (w, h) = self.frame;
         let text = |lines: Vec<String>| lines.iter().map(|l| clean(l, 6000)).filter(|l| !l.is_empty()).collect();
         List {
+            window_token: self.window_token,
             pointed: self.pointed,
             table: self.table,
             frame_seq: self.frame_seq,

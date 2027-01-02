@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Hansom
 
@@ -14,10 +14,10 @@ import Testing
     settings.pick(.other)
     try FileManager.default.createDirectory(at: usage.runs, withIntermediateDirectories: true)
     let id = UUID()
-    func turn(_ question: String, _ answer: String) throws -> Usage.Task {
+    func turn(_ question: String, _ answer: String, end: Usage.Task.End = .finished) throws -> Usage.Task {
         var record = Usage.Task(at: Date(), settings: settings)
         record.text = question
-        record.end = .finished
+        record.end = end
         record.session = id
         record.log = record.id.uuidString + ".jsonl"
         let message = String(decoding: try JSONSerialization.data(withJSONObject: [["role":"assistant", "parts":[["type":"text", "content":answer]]]]), as: UTF8.self)
@@ -67,6 +67,23 @@ import Testing
     #expect(oldTurn.destination == nil && !oldTurn.canRestore(at: first))
     #expect(worker.show(Session(tasks: [oldTurn], said: "A-only answer")))
     #expect(worker.phase == .answer("A-only answer") && !worker.goesOn)
+
+    let cells = "Name\tDate\r\n\te\u{301}  ", fence = "```tsv\n\(cells)\n```"
+    let saved = try turn("Copy the old spreadsheet", fence)
+    #expect(worker.show(Session(tasks: [saved])))
+    guard case .answer(let restored, _) = worker.phase else { Issue.record("Expected the saved answer"); return }
+    #expect(Answer.cells(restored)?.utf8.elementsEqual(cells.utf8) == true)
+
+    let receipt = "The desktop received Save. The saved result is unverified."
+    let submitted = try turn("Create the contact", receipt, end: .submitted)
+    settings.otherAddress = b
+    let session = try #require(usage.sessions(1).first)
+    #expect(session.tasks.last?.end == .submitted && !session.turns(usage).contains { $0.task.id == submitted.id })
+    _ = NSApplication.shared
+    let bar = HiddenBar(worker: worker, voice: FakeVoice(home: folder), settings: { _ in })
+    bar.open(session)
+    #expect(worker.phase == .submitted(receipt) && bar.model.text.isEmpty)
+    #expect(worker.before.isEmpty && !worker.goesOn && worker.last == nil)
 }
 
 @Test func recentHistoryReusesOnlyOnDeviceLegacyRecordsAndDistinguishesSignInChanges() throws {

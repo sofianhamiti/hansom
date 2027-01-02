@@ -140,14 +140,9 @@ final class Agents {
             Task { @MainActor in
                 guard requests.contains("\(id)") else { return }  // called off before it began
                 let tool = given["name"] as? String ?? ""
-                let (text, bad) = await call(tool, given["arguments"] as? [String: Any] ?? [:])
+                let result = await call(tool, given["arguments"] as? [String: Any] ?? [:])
                 guard requests.remove("\(id)") != nil else { return }
-                let cellResult = !bad && (tool == "do_task" || tool == "wait") ? Answer.cells(text) : nil
-                if let cellResult {
-                    send(["id": id, "result": Agents.said("Manual paste required. Copy the following cells and paste them into the selected range.", false, cells: cellResult)])
-                } else {
-                    send(["id": id, "result": Agents.said(text, bad)])
-                }
+                send(["id": id, "result": result])
             }
         }
 
@@ -155,40 +150,53 @@ final class Agents {
             c.send(content: Agents.line(m), completion: .idempotent)
         }
 
-        @MainActor func call(_ tool: String, _ given: [String: Any]) async -> (String, Bool) {
-            guard all.on, !closed, all.connections.contains(where: { $0 === c }) else { return ("The user turned this off.", true) }
-            if !mine, worker.busy { return ("The user or another agent is using Hansom now. Try again later.", true) }
+        @MainActor func call(_ tool: String, _ given: [String: Any]) async -> [String: Any] {
+            guard all.on, !closed, all.connections.contains(where: { $0 === c }) else { return Agents.said("The user turned this off.", true) }
+            if !mine, worker.busy { return Agents.said("The user or another agent is using Hansom now. Try again later.", true) }
             if HostCommand.names.contains(tool) {
-                do { return (try await worker.hostCall(HostCommand(tool, given), from: id), false) }
-                catch { return ((error as? Refused)?.why ?? "The host request failed.", true) }
+                do { return Agents.said(try await worker.hostCall(HostCommand(tool, given), from: id), false) }
+                catch { return Agents.said((error as? Refused)?.why ?? "The host request failed.", true) }
             }
-            guard worker.host == nil else { return ("A host session is open. Use host_stop to end your session first.", true) }
+            guard worker.host == nil else { return Agents.said("A host session is open. Use host_stop to end your session first.", true) }
             switch tool {
             case "do_task":
-                if worker.setup.settings.hostOnly { return ("Hansom uses your assistant as planner. Use host_start, or choose a provider under AI for do_task.", true) }
-                if mine, case .paused = worker.phase, worker.composing() { return ("The user is composing a correction. Use wait.", false) }
+                if worker.setup.settings.hostOnly { return Agents.said("Hansom uses your assistant as planner. Use host_start, or choose a provider under AI for do_task.", true) }
+                if mine, case .paused = worker.phase, worker.composing() { return Agents.said("The user is composing a correction. Use wait.", false) }
                 let task = (given["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 // Where it was, else in Finder: the app in front is the agent's own.
                 let before = mine ? worker.app.flatMap { $0.isTerminated ? nil : $0 } : nil
-                guard !task.isEmpty, let app = before ?? .finder else { return ("Say what to do.", true) }
+                guard !task.isEmpty, let app = before ?? .finder else { return Agents.said("Say what to do.", true) }
                 if !mine || given["new"] as? Bool == true { worker.forget() }
                 worker.ask(task, in: app, for: id)
             case "wait" where mine: break
             case "stop" where mine: worker.stop()
-            default: return ("There is no task of yours.", true)
+            default: return Agents.said("There is no task of yours.", true)
             }
             let until = Date() + 45  // agents give up after a minute
             while mine, worker.host == nil, worker.busy, Date() < until { try? await Task.sleep(for: .milliseconds(100)) }
-            guard mine, worker.host == nil else { return ("The user took over.", false) }
+            guard mine, worker.host == nil else { return Agents.said("The user took over.", false) }
             switch worker.phase {
-            case .idle: return ("Stopped.", false)
-            case .working: return ("Still working: \(worker.doing). Call wait.", false)
-            case .paused: return ("Paused: the user is using the Mac. Call wait.", false)
-            case .asking(let words): return ("It asks the user: \(words). Call wait.", false)
-            case .answer(let text): return (text, false)
-            case .problem(let text, _): return (text, true)
-            case .stopped: return ("Stopped, by the user or by you.", false)
+            case .idle: return Agents.said("Stopped.", false)
+            case .working: return Agents.said("Still working: \(worker.doing). Call wait.", false)
+            case .paused: return Agents.said("Paused: the user is using the Mac. Call wait.", false)
+            case .asking(let words): return Agents.said("It asks the user: \(words). Call wait.", false)
+            case .answer(let text, let cells):
+                return taskResult(text, false, cells, tool)
+            case .submitted(let text, let cells):
+                var result = taskResult(text, false, cells, tool)
+                result["structuredContent"] = ["outcome": "submitted"]
+                return result
+            case .problem(let text, _, let cells):
+                return taskResult(text, true, cells, tool)
+            case .stopped: return Agents.said("Stopped, by the user or by you.", false)
             }
+        }
+
+        private func taskResult(_ text: String, _ bad: Bool, _ cells: String?, _ tool: String) -> [String: Any] {
+            let paste = "Manual paste required. Copy the following cells and paste them into the selected range."
+            if let cells { return Agents.said(text + "\n\n" + paste, bad, cells: cells) }
+            if tool == "wait" || tool == "do_task", !bad, let cells = Answer.cells(text) { return Agents.said(paste, false, cells: cells) }
+            return Agents.said(text, bad)
         }
     }
 

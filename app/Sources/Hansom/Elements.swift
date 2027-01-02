@@ -118,6 +118,8 @@ struct Offscreen: Equatable {
 /// The list of one app: read off the main thread, a slow app takes its time.
 struct Reading {
     var entries: [Entry] = [], truncated = false, offscreen = Offscreen()
+    /// Bound only when the entire list belongs to one physical window.
+    var window: AXNode?
     /// Password fields, in global points.
     var secrets: [CGRect] = []
 
@@ -158,11 +160,15 @@ struct Reading {
 
     init() {}
 
-    init(pid: pid_t, map: Mapping) {
-        let app = AXNode(pid: pid)
+    static func windows(of app: AXNode, pid: pid_t) -> [AXNode] {
         let front = app.node(kAXFocusedWindowAttribute) ?? app.node(kAXMainWindowAttribute)
         // On another desktop only the one in the picture.
-        let windows = Behind.isBehind(pid) && Eyes.windows(pid).isEmpty && front != nil ? [front!] : Self.uncovered(app.allWindows, front: front)
+        return Behind.isBehind(pid) && Eyes.windows(pid).isEmpty && front != nil ? [front!] : uncovered(app.allWindows, front: front)
+    }
+
+    init(pid: pid_t, map: Mapping) {
+        let app = AXNode(pid: pid), windows = Self.windows(of: app, pid: pid)
+        window = windows.count == 1 ? windows[0] : nil
         // Open menus and dialogs are read first, so that no limit cuts them for what is behind them.
         let onTop = Self.onTop(app, windows)
         var stack = windows.enumerated().map { Step(node: $1, inFront: $0 == 0) }

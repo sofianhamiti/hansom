@@ -1,4 +1,5 @@
 import SwiftUI
+import Carbon.HIToolbox
 import Testing
 @testable import Hansom
 
@@ -49,11 +50,14 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
         let used: [String: Any] = ["text": "Compare three flats in Lisbon", "tokens": [250_000, 24_000, 115_000, 0], "log": "x", "steps": 31, "errors": 1, "repeats": 1, "sites": (1...7).map { "site\($0).example" }]
         let worker = Worker(setup: Setup(), harness: Harness(logs: none)), voice = Voice(), bar = HiddenBar(worker: worker, voice: voice, settings: { _ in })
         (voice.model, worker.known) = (.ready, true)
+        bar.model.reviewShortcut = Shortcut(key: kVK_Space, modifiers: optionKey)
         (worker.doing, worker.started) = ("Pressing Filters", Date() - 12)
         let phases: [(String, Worker.Phase)] = [
             ("1-empty", .idle), ("2-working", .working), ("3-paused", .paused(goesOn: nil)), ("4-going-on", .paused(goesOn: 2)), ("4b-opened", .paused(goesOn: nil)), ("4c-typed", .paused(goesOn: nil)),
             ("5-question", .asking("Delete what is selected?\ncherry.txt")), ("6-answer", .answer(answer)),
+            ("5d-question-focused", .asking("Delete what is selected?\ncherry.txt")),
             ("7-long-answer", .answer(research)), ("6d-folded", .answer(answer)), ("6e-side-folded", .answer(answer)), ("2b-side", .working), ("3b-side", .paused(goesOn: nil)), ("6c-answer-wrong", .answer(answer)),
+            ("8a-submitted-contact", .submitted(#"The desktop received "Save" on "contacts.app A Demo Contacts Application". The saved result is unverified."#)),
             ("8-problem", .problem("Hansom is not allowed to do this yet. Finish the setup in Settings, then ask again.", fix: .allow("Accessibility"))), ("9-stopped", .stopped), ("1h-recent", .idle), ("1i-list", .idle), ("1j-list-delete", .idle),
             ("5b-long-question", .asking("Send this message to Ann?\n" + research)), ("5c-question-typed", .asking("Delete what is selected?\ncherry.txt")),
             ("1c-typed", .idle), ("1g-update", .idle), ("1d-long-text", .idle), ("1e-12-lines", .idle), ("1f-no-microphone", .idle), ("6b-answer-typed", .answer(answer)),
@@ -68,7 +72,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
                 worker.phase = .working
                 worker.harness.got(["type": "end", "ok": true, "text": answer, "used": used])
             }
-            if case .answer(let text) = phase {
+            if case .answer(let text, _) = phase {
                 worker.phase = .working
                 (worker.started, worker.record) = (Date() - 190, Usage.Task(at: Date() - 190, settings: worker.setup.settings))
                 worker.harness.got(["type": "end", "ok": true, "text": text, "used": used])
@@ -76,6 +80,10 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
                 bar.model.asksWhy = name.hasSuffix("wrong")
             }
             worker.phase = phase
+            if name == "5d-question-focused", let request = worker.pendingQuestion {
+                bar.orderFrontRegardless()
+                bar.review(request)
+            }
             bar.model.folded = name.hasSuffix("folded")
             bar.model.side = side || name.contains("side")
             bar.model.recent = name.hasSuffix("recent") || name.contains("list")
@@ -90,7 +98,7 @@ func picturesOfTheFirstStart() throws { try Shots.firstStart(ProcessInfo.process
             voice.fix = .allow("Microphone")
             voice.listening = name.hasPrefix("v") && !name.hasSuffix("typed")
             voice.hears = voice.listening && name != "v7-let-go"
-            voice.heard = !voice.listening || name == "v1-listening" ? "" : name == "v4-with-draft" ? "and a garden" : name == "v6-one-line" || name == "v7-let-go" ? "Only flats with a balcony" : "Find a 2-bedroom apartment to rent in San Francisco, under $5,000 a month"
+            voice.transcribing = name == "v7-let-go"
             voice.level.now = name == "v7-let-go" ? 0 : 0.7
             let view = BarView(worker: worker, voice: voice, model: bar.model, bar: bar).background(Color(nsColor: .windowBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: Bar.corner))
             try draw(view, "\(folder)/\(side ? "z" : "")\(name)")

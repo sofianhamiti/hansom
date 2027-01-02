@@ -9,12 +9,18 @@ final class Worker: ObservableObject {
         /// It goes on by itself in so many seconds; nil: it waits for Continue.
         case paused(goesOn: Int?)
         case asking(String)
-        case answer(String), problem(String, fix: Fix? = nil), stopped
+        case submitted(String, cells: String? = nil)
+        case answer(String, cells: String? = nil), problem(String, fix: Fix? = nil, cells: String? = nil), stopped
     }
     /// What solves a problem: a page of the settings, or a permission of macOS.
     enum Fix: Equatable { case page(SettingsView.Page), allow(String) }
 
-    @Published var phase = Phase.idle
+    @Published var phase = Phase.idle {
+        didSet { if case .asking = phase { questionNumber += 1 } }
+    }
+    // Even identical wording, or a reused harness id, needs a new review.
+    private var questionNumber = 0
+    var pendingQuestion: Int? { if case .asking = phase { questionNumber } else { nil } }
     let pointing = Pointing()
     private var correctedItem: PointedItem?
     @Published private(set) var correctionProblem: String?
@@ -53,7 +59,8 @@ final class Worker: ObservableObject {
     private(set) var endedAt = 0.0
 
     let harness: Harness, setup: Setup
-    private let hands = Hands(), input = UserInput()
+    private let hands = Hands()
+    let input = UserInput()
     /// An app that this task needed and that the user has turned off.
     @Published private(set) var wants: URL?
     private var timer: Timer?
@@ -69,7 +76,8 @@ final class Worker: ObservableObject {
     private var reading = false, readAgainAt = Double.infinity, tellAnyway = false
     private let readQueue = DispatchQueue(label: "hansom.reading")
     private var lists: [(id: String, entries: [Entry])] = [], listCount = 0
-    private var list: (offscreen: Offscreen, size: [Int], secrets: [CGRect])?
+    private var list: (offscreen: Offscreen, size: [Int], secrets: [CGRect], window: AXNode?)?
+    private var windowToken = 0
     private var firstList: (() -> Void)?
 
     private var readingFocus = false, focusAgain = false, stateSent: NSDictionary?
@@ -90,7 +98,9 @@ final class Worker: ObservableObject {
     private var connection = ""
     /// Each conversation has a number. The last answer for the user, and the one it is from.
     private var talk = 0
-    private(set) var last: (text: String, talk: Int)?
+    private(set) var last: (text: String, talk: Int, cells: String?)?
+    /// Exact cells for recent local receipts. Task logs retain only the redacted receipt.
+    private var receiptCells: [(session: UUID, task: UUID, cells: String)] = []
     /// What the last answer took.
     @Published private(set) var task: Usage.Task?
     /// The conversation, in Usage; and what was said in one that was opened again, which the harness does not know.
@@ -179,10 +189,8 @@ final class Worker: ObservableObject {
                 throw Refused("Allow Input Monitoring in Hansom’s Mac permissions so you can take over.")
             }
             let session = HostSession(owner: client, surface: binding, permitted: { Agents.hostAllowed() })
-            (host, agent, app, started, askedAt, wants) = (session, client, binding.app, Date(), now(), nil)
-            let question = "Does code \(session.code) match your assistant? Let it read this document and edit at its selection for up to 10 minutes?\n\(binding.localName)"
-            (doing, phase) = ("Waiting for your approval", .asking(question))
-            say(question)
+            (agent, app, started, wants) = (client, binding.app, Date(), nil)
+            askForDocumentAccess(session)
             timer = .scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
             return "Session \(session.id.uuidString). Show the user code \(session.code) to match in Hansom. Call host_observe with the session ID."
         }
@@ -450,7 +458,6 @@ final class Worker: ObservableObject {
         case (.working, .moved): if now() > ignoreMovesUntil { pause(moved: true) }
         case (.working, .clicked) where overStop(): stop()
         case (.working, .clicked) where now() < ignoreMovesUntil - 0.5 && overBar(): break  // the second half of a double-click on Continue
-        case (.asking, .escaped) where app?.isActive == true: answer(false)  // in another app that Esc is for that one
         case (.asking, .clicked) where !overBar(), (.asking, .typed) where app?.isActive == true && !NSApp.windows.contains(where: \.isKeyWindow):  // what the question is about may be another thing now
             resumed()
             phase = .working
@@ -499,7 +506,7 @@ final class Worker: ObservableObject {
     /// The last answer again, with its conversation while the harness still has it.
     func showLast() {
         guard !busy, let last else { return }
-        (known, agent, wants, phase) = (last.talk == talk && talksTo == connection, nil, nil, .answer(last.text))
+        (known, agent, wants, phase) = (last.talk == talk && talksTo == connection, nil, nil, .answer(last.text, cells: last.cells))
     }
 
     /// What the user asked, the newest first; without logs, only the last one.
@@ -519,9 +526,19 @@ final class Worker: ObservableObject {
             showLast()
             return true
         }
-        let usage = Usage(harness.logs), turns = old.turns(usage)
+        let usage = Usage(harness.logs)
+        if let latest = old.tasks.last, latest.end == .submitted || latest.end == .problem && latest.hadCells == true {
+            guard var receipt = usage.answer(latest) else { return false }
+            let cells = receiptCells.first { $0.task == latest.id }?.cells
+            if latest.hadCells == true && cells == nil { receipt += "\n\nThe cells were not saved in history." }
+            // A receipt can be read again; its original request should not be submitted again.
+            (known, before, restoredDestination, agent, wants, session, last, task) = (false, [], nil, nil, nil, old.id, nil, latest)
+            phase = latest.end == .submitted ? .submitted(receipt, cells: cells) : .problem(receipt, cells: cells)
+            return true
+        }
+        let turns = old.turns(usage)
         guard let (took, answer) = turns.last else { return false }
-        (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1), took)  // the harness has another one
+        (known, agent, wants, session, connection, last, task) = (false, nil, nil, old.id, talksTo, (answer, -1, nil), took)  // the harness has another one
         let current = Usage.Task(at: Date(), settings: setup.settings)
         restoredDestination = current.destination
         let tail = old.tasks.reversed().prefix { $0.canRestore(at: current) }
@@ -538,6 +555,7 @@ final class Worker: ObservableObject {
         } ?? (!busy && session == old.id)
         if mine, !busy { forget() }
         if mine { (last, task) = (nil, nil) }
+        receiptCells.removeAll { $0.session == old.id }
         try Usage(harness.logs).deleteLogs(old.logs)
         return mine
     }
@@ -604,6 +622,16 @@ final class Worker: ObservableObject {
         host?.revoke()
         (host, hostRequest) = (nil, nil)
         rest()
+        // Only tasks with a log enter disk history; their cells never do.
+        switch p {
+        case .submitted(_, let cells?), .problem(_, _, let cells?):
+            if agent == nil, let kept = record, spent["log"] is String {
+                record?.hadCells = true
+                receiptCells.append((kept.session ?? kept.id, kept.id, cells))
+                if receiptCells.count > 12 { receiptCells.removeFirst() }
+            }
+        default: break
+        }
         let done = note(p)
         (seen, latest, lists, list) = ([:], nil, [], nil)  // nothing of the other app is held between tasks
         input.stop()
@@ -611,17 +639,17 @@ final class Worker: ObservableObject {
         // An app that is off only matters when the answer is about it.
         var said = ""
         switch p {
-        case .answer(let text), .problem(let text, _): said = text
+        case .answer(let text, _), .submitted(let text, _), .problem(let text, _, _): said = text
         default: break
         }
         if let app = wants, steps > stepsBefore || !said.contains(app.deletingPathExtension().lastPathComponent) { wants = nil }
         if agent == nil {
-            if case .answer = p { (last, task) = ((said, talk), done) }
+            if case .answer(_, let cells) = p { (last, task) = ((said, talk, cells), done) }
             say(said.isEmpty ? "Stopped" : Answer.styled(said).string)
         }
         (timer, endedAt, phase) = (nil, now(), p)
         ended()
-        if case .problem(let why, _) = p, let selection, selection.steps == steps { selection.restore(why) }
+        if case .problem(let why, _, _) = p, let selection, selection.steps == steps { selection.restore(why) }
         selection = nil
     }
 
@@ -694,9 +722,13 @@ final class Worker: ObservableObject {
         case _ where host != nil: break  // a planner reply cannot drive a host session
         case "end" where busy && stops == 0:  // else it ended just before the user said more
             spent = m["used"] as? [String: Any] ?? [:]
-            if m["ok"] as? Bool == true { return end(.answer(text.isEmpty ? "Done." : text)) }
+            let cells = m["cells"] as? String
+            if m["ok"] as? Bool == true { return end(.answer(text.isEmpty ? "Done." : text, cells: cells)) }
+            if m["ok"] as? Bool == false, m["outcome"] as? String == "submitted" {
+                return end(.submitted(text.isEmpty ? "Save requested. The stored result is unverified." : text, cells: cells))
+            }
             setup.refresh()
-            end(.problem(text.isEmpty ? "Hansom stopped before the task was done. Ask again." : text, fix: missing ?? (text.localizedCaseInsensitiveContains("in Settings") ? .page(.model) : nil)))
+            end(.problem(text.isEmpty ? "Hansom stopped before the task was done. Ask again." : text, fix: missing ?? (text.localizedCaseInsensitiveContains("in Settings") ? .page(.model) : nil), cells: cells))
         case _ where stops > 0 || !busy: break
         case "capture" where phase == .working && m["first_seq"] as? Int == firstSeq:
             doing = "Checking the current view"
@@ -745,12 +777,18 @@ final class Worker: ObservableObject {
         awake = nil
     }
 
-    func answer(_ yes: Bool) {
-        // A click that was on its way before the question came up is no yes.
-        guard case .asking = phase, !yes || now() > askedAt + 0.5 else { return }
+    func askForDocumentAccess(_ session: HostSession) {
+        (host, askedAt) = (session, now())
+        let question = "Does code \(session.code) match your assistant? Let it read this document and edit at its selection for up to 10 minutes?\n\(session.surface.localName)"
+        (doing, phase) = ("Waiting for your approval", .asking(question))
+        say(question)
+    }
+
+    func answer(_ yes: Bool, for request: Int, beganAt: Double = now()) {
+        // A click or key that was on its way before the question appeared is no yes.
+        guard request == pendingQuestion, !yes || min(beganAt, now()) > askedAt + 0.5 else { return }
         if let host {
-            guard yes, !host.expired, Agents.hostAllowed(), host.surface.current() else { return stop() }
-            host.approve()
+            guard yes, host.approve() else { return stop() }
             stayAwake()
             (doing, phase) = ("Local assistant · \(host.surface.localName)", .working)
             return
@@ -759,7 +797,7 @@ final class Worker: ObservableObject {
         resumed()
         stayAwake()
         (phase, doing, ignoreMovesUntil) = (.working, yes ? "Continuing" : "Thinking", now() + 1)
-        let ticket = hands.ticket, message: [String: Any] = ["type": "answer", "id": question, "yes": yes]
+        let ticket = hands.ticket, message: [String: Any] = ["type": "answer", "id": question, "yes": yes, "at": now()]
         // The bar must be out of the way first, or it is in front of the very button it allows.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { if ticket == self.hands.ticket { self.harness.send(message) } }
     }
@@ -791,6 +829,10 @@ final class Worker: ObservableObject {
         if job.confirmed { (job.selection, asked) = (asked, nil) }
         // A step for the app before this one, or for a list that is gone.
         var stale = frame < firstSeq && action != "open"
+        if let token = m["window_token"] {
+            job.window = list?.window
+            stale = stale || job.window == nil || token as? Int != windowToken
+        }
         if let n = m["n"] as? Int {
             job.entry = lists.first { $0.id == m["table"] as? String }?.entries.first { $0.element.n == n }
             stale = stale || job.entry == nil
@@ -957,15 +999,18 @@ final class Worker: ObservableObject {
             harness.send(["type": "frame", "seq": seq, "captured": picture.captured, "bytes": jpeg.count], bytes: jpeg)
         }
         let size = [picture.map.width, picture.map.height]
-        let same = list?.offscreen == r.offscreen && list?.size == size && lists.last?.entries.map(\.element) == r.entries.map(\.element)
+        let sameWindow = r.window.map { list?.window?.same($0) == true } ?? (list?.window == nil)
+        if !sameWindow, r.window != nil { windowToken += 1 }
+        let same = sameWindow && list?.offscreen == r.offscreen && list?.size == size && lists.last?.entries.map(\.element) == r.entries.map(\.element)
         if same {
             lists[lists.count - 1].entries = r.entries  // the window may have moved
         } else {
             listCount += 1
             lists = lists.suffix(7) + [("t\(listCount)", r.entries)]
         }
-        list = (r.offscreen, size, r.secrets)
+        list = (r.offscreen, size, r.secrets, r.window)
         var m: [String: Any] = ["type": "elements", "table": lists.last!.id, "frame_seq": seq, "frame": size]
+        if r.window != nil { m["window_token"] = windowToken }
         if let correctedItem, correctedItem.app == app {
             m["pointed"] = Self.pointNumber(correctedItem, in: r.entries)
         }

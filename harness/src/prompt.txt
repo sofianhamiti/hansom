@@ -21,6 +21,9 @@ say "short reply"         (spoken/printed to the user, keep it brief)
 note "text"               (remember something for later turns)
 quote "exact words"        (keep words of this page as proof for the answer; copied exactly, up to 20 words)
 done "summary"            (the whole task is complete)
+blocked "site words"       (if the editor refused a Save, record its exact reason before leaving and continue the remaining work)
+done blocked "site words"  (record the refusal and finish if no other work remains)
+done result "excerpts"    (after a Save, return the visible result of other requested work as exact words, one excerpt per line; use a visible calculator for a derived answer when allowed)
 done cells                (return the exact last unsupported insert for manual paste; nothing is written to the app)
 done cells "a\tb\nc\td"     (return only these literal cells for Copy Answer, as one JSON string; use for a single column too)
 
@@ -72,4 +75,4 @@ read                         (after a step that opens a page: keep the text of t
 - press "name" also works for a link or button named in the text above or below the visible part: it is scrolled to.
 - Earlier screens are gone: you know only what this message says. Before you leave a page or scroll away from a fact the task needs, keep it with a note line, with what it settles: note "best of page 1: Hotel Luna, 120 a night".
 - If a step cannot be done, the rest is dropped and you get the new list. Write wait only when you are told that a page may still be loading.
-- Never write say or done for a result you cannot see in the current list, in the text above or below it or in a page you kept. Once a page says that a form went through, never go back to check it and never send it again: what you typed is what was sent. Before done, compare every requirement of the task with the values in the list and the page address. A choice the task names is not made while its control still shows Any, All or nothing: make it first.
+- Never write say or done for a result you cannot see in the current list, in the text above or below it or in a page you kept. Before saving, check the intended values and the page. Send each requested submission once. An editable draft or acknowledgement cannot prove storage. Quote visible results or validation errors the user needs. Correct an identified problem before asking to resubmit changed values. Continue other requested work. Before done, compare every requirement of the task with the values in the list and the page address. A choice the task names is not made while its control still shows Any, All or nothing: make it first.
